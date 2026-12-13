@@ -488,9 +488,18 @@ export const syncCardWithLinkedRun = (
         ? "needs_attention"
         : "done";
   const updatedAt = new Date(run.endedAt ?? run.startedAt).toISOString();
+  const assignedAgentId = card.assignedAgentId ?? run.agentId;
+  if (
+    card.assignedAgentId === assignedAgentId &&
+    card.status === status &&
+    card.updatedAt === updatedAt &&
+    card.lastActivityAt === updatedAt
+  ) {
+    return card;
+  }
   return {
     ...card,
-    assignedAgentId: card.assignedAgentId ?? run.agentId,
+    assignedAgentId,
     status,
     updatedAt,
     lastActivityAt: updatedAt,
@@ -505,12 +514,19 @@ const syncCardWithAgent = (
   const agent = agents.find((entry) => entry.agentId === card.assignedAgentId);
   if (!agent) return card;
   if (agent.awaitingUserInput && card.status !== "done") {
+    const lastActivityAt = agent.lastActivityAt === null
+      ? card.lastActivityAt
+      : new Date(agent.lastActivityAt).toISOString();
+    if (
+      card.status === "needs_attention" &&
+      card.lastActivityAt === lastActivityAt
+    ) {
+      return card;
+    }
     return {
       ...card,
       status: "needs_attention",
-      lastActivityAt: new Date(
-        agent.lastActivityAt ?? Date.now(),
-      ).toISOString(),
+      lastActivityAt,
     };
   }
   return card;
