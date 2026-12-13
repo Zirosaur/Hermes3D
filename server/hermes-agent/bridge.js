@@ -224,6 +224,7 @@ const toHermes3dAgents = (profiles) => {
         identity: { name: display, emoji: isDefault ? "🤖" : "🧑‍💻" },
         role,
         model: asString(p.model),
+        provider: asString(p.provider),
         isDefault,
         profile: isDefault ? "" : name,
       };
@@ -652,12 +653,14 @@ function createHermesAgentUpstream(options) {
         return resOk(id, {
           defaultId: defaultAgentId,
           mainKey: MAIN_KEY,
-          agents: agentRoster.map(({ id: agentId, name, workspace, identity, role }) => ({
+          agents: agentRoster.map(({ id: agentId, name, workspace, identity, role, model, provider }) => ({
             id: agentId,
             name,
             workspace,
             identity,
             role,
+            model,
+            provider,
           })),
         });
 
@@ -702,7 +705,7 @@ function createHermesAgentUpstream(options) {
                 updatedAt: Date.now(),
                 displayName: "Main",
                 origin: { label: agent.name, provider: "hermes" },
-                modelProvider: "hermes",
+                modelProvider: asString(agent.provider) || ((agent.id === defaultAgentId) ? (agentRoster.find(a=>a.provider)?.provider) : undefined) || "hermes",
               },
               ...stored.map((s) => ({
                 key: `agent:${agent.id}:${asString(s.id)}`,
@@ -710,7 +713,7 @@ function createHermesAgentUpstream(options) {
                 updatedAt: typeof s.started_at === "number" ? s.started_at * 1000 : null,
                 displayName: asString(s.title, "Session"),
                 origin: { label: agent.name, provider: "hermes" },
-                modelProvider: "hermes",
+                modelProvider: asString(agent.provider) || ((agent.id === defaultAgentId) ? (agentRoster.find(a=>a.provider)?.provider) : undefined) || "hermes",
               })),
             ];
           })

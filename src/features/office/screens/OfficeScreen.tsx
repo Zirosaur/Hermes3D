@@ -2664,6 +2664,19 @@ export function OfficeScreen({
         });
         if (speech) {
           setFeedEvents((previous) => [speech, ...previous].slice(0, 6));
+          const agentId = (event.payload as { agentId?: string } | null)?.agentId || speech.id;
+          if (agentId) {
+            dispatch({
+              type: "agents/update",
+              agentId,
+              patch: {
+                status: "idle",
+                lastAssistantMessageAt: speech.ts,
+                latestPreview: speech.text,
+                lastActivityAt: speech.ts,
+              },
+            } as never);
+          }
         }
         return;
       }
