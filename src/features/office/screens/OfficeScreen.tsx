@@ -2655,6 +2655,21 @@ export function OfficeScreen({
       ) {
         return;
       }
+      if (event.event === "office.turn.start") {
+        const startAgentId = (event.payload as { agentId?: string } | null)?.agentId || "";
+        const startAtMs = (event.payload as { atMs?: number } | null)?.atMs;
+        if (startAgentId) {
+          dispatch({
+            type: "agents/update",
+            agentId: startAgentId,
+            patch: {
+              status: "running",
+              lastActivityAt: typeof startAtMs === "number" ? startAtMs : Date.now(),
+            },
+          } as never);
+        }
+        return;
+      }
       if (event.event === "office.speech") {
         // A turn driven from another client (desktop app, TUI, CLI). It has no
         // run of its own, so it bypasses the chat/run machinery and lands

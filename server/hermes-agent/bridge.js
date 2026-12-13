@@ -581,12 +581,28 @@ function createHermesAgentUpstream(options) {
     });
   };
 
+  const handlePublishedTurnStart = (turn) => {
+    const agent = agentRoster.find((a) => a.id === turn.profile);
+    if (!agent) {
+      log(`[office-speech] no agent for profile "${turn.profile}"; turn-start ignored`);
+      return;
+    }
+    emitEvent("office.turn.start", {
+      agentId: agent.id,
+      name: agent.name,
+      text: turn.text,
+      atMs: turn.atMs,
+      sessionId: turn.sessionId,
+    });
+  };
+
   const startOfficeSpeech = () => {
     if (officeSpeech) return;
     officeSpeech = createOfficeSpeechSubscriber({
       url,
       token,
       onTurn: handlePublishedTurn,
+      onTurnStart: handlePublishedTurnStart,
       log,
     });
   };
@@ -634,7 +650,7 @@ function createHermesAgentUpstream(options) {
           "tasks.update",
           "cron.list",
         ],
-        events: ["chat", "agent", "presence", "heartbeat", "cron"],
+        events: ["chat", "agent", "presence", "heartbeat", "cron", "office.speech", "office.turn.start"],
       },
       snapshot: {
         health: { agents, defaultAgentId },
@@ -704,16 +720,18 @@ function createHermesAgentUpstream(options) {
                 agentId: agent.id,
                 updatedAt: Date.now(),
                 displayName: "Main",
-                origin: { label: agent.name, provider: "hermes" },
-                modelProvider: asString(agent.provider) || ((agent.id === defaultAgentId) ? (agentRoster.find(a=>a.provider)?.provider) : undefined) || "hermes",
+                origin: { label: agent.name, provider: asString(agent.provider) || undefined },
+                modelProvider: asString(agent.provider) || undefined,
+                model: asString(agent.model) || undefined,
               },
               ...stored.map((s) => ({
                 key: `agent:${agent.id}:${asString(s.id)}`,
                 agentId: agent.id,
                 updatedAt: typeof s.started_at === "number" ? s.started_at * 1000 : null,
                 displayName: asString(s.title, "Session"),
-                origin: { label: agent.name, provider: "hermes" },
-                modelProvider: asString(agent.provider) || ((agent.id === defaultAgentId) ? (agentRoster.find(a=>a.provider)?.provider) : undefined) || "hermes",
+                origin: { label: agent.name, provider: asString(agent.provider) || undefined },
+                modelProvider: asString(agent.provider) || undefined,
+                model: asString(agent.model) || undefined,
               })),
             ];
           })
@@ -764,11 +782,16 @@ function createHermesAgentUpstream(options) {
             log(`[hermes-agent] model switch failed: ${errorMessage(err)}`);
           }
         }
+        const patchedAgentId = parseSessionKey(key).agentId;
+        const patchedAgent = agentRoster.find((a) => a.id === patchedAgentId);
         return resOk(id, {
           ok: true,
           key,
           entry: { thinkingLevel: p.thinkingLevel },
-          resolved: { model: model || undefined, modelProvider: "hermes" },
+          resolved: {
+            model: model || asString(patchedAgent?.model) || undefined,
+            modelProvider: asString(patchedAgent?.provider) || asString(p.modelProvider) || undefined,
+          },
         });
       }
 
@@ -891,9 +914,18 @@ function createHermesAgentUpstream(options) {
             .map((o) => asString(o?.id) || asString(o?.slug) || asString(o?.model))
             .filter(Boolean)
             .map((modelId) => ({ id: modelId, name: modelId }));
-          return resOk(id, { models: models.length ? models : [{ id: "hermes", name: "hermes" }] });
+          const rosterModels = agentRoster
+            .map((a) => asString(a.model))
+            .filter(Boolean)
+            .map((modelId) => ({ id: modelId, name: modelId }));
+          const uniqueModels = [...new Map([...rosterModels, ...models].map((m) => [m.id, m])).values()];
+          return resOk(id, { models: uniqueModels });
         } catch {
-          return resOk(id, { models: [{ id: "hermes", name: "hermes" }] });
+          const rosterModels = agentRoster
+            .map((a) => asString(a.model))
+            .filter(Boolean)
+            .map((modelId) => ({ id: modelId, name: modelId }));
+          return resOk(id, { models: [...new Map(rosterModels.map((m) => [m.id, m])).values()] });
         }
       }
 

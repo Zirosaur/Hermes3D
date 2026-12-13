@@ -23,8 +23,9 @@ const DEFAULT_CHANNEL = "hermes3d";
 
 const RECONNECT_BACKOFF_MS = [1_000, 2_000, 5_000, 15_000, 30_000];
 
-/** Frame shape the plugin emits; anything else on the channel is ignored. */
+/** Frame shapes the plugin emits; anything else on the channel is ignored. */
 const FRAME_KIND = "agent.turn";
+const FRAME_TURN_START_KIND = "agent.turn.start";
 
 /**
  * A turn older than this is dropped. Reconnecting can deliver a backlog, and
@@ -71,19 +72,23 @@ const parseTurnFrame = (raw, nowMs = Date.now()) => {
     return null;
   }
   if (!frame || typeof frame !== "object") return null;
-  if (frame.kind !== FRAME_KIND) return null;
+  if (frame.kind !== FRAME_KIND && frame.kind !== FRAME_TURN_START_KIND) return null;
 
   const profile = typeof frame.profile === "string" ? frame.profile.trim() : "";
   const text = typeof frame.text === "string" ? frame.text.trim() : "";
-  if (!profile || !text) return null;
+  if (!profile) return null;
+  // A turn-start frame only marks the profile busy; an empty preview is valid.
+  if (frame.kind === FRAME_KIND && !text) return null;
 
   const atMs = Number.isFinite(frame.atMs) ? Number(frame.atMs) : nowMs;
   if (nowMs - atMs > MAX_TURN_AGE_MS) return null;
 
   return {
+    kind: frame.kind === FRAME_TURN_START_KIND ? FRAME_TURN_START_KIND : FRAME_KIND,
     profile,
     text,
     sessionId: typeof frame.sessionId === "string" ? frame.sessionId : "",
+    platform: typeof frame.platform === "string" ? frame.platform : "",
     atMs,
   };
 };
@@ -91,8 +96,9 @@ const parseTurnFrame = (raw, nowMs = Date.now()) => {
 /**
  * Subscribe to published turns.
  *
- * `onTurn` is called with `{ profile, text, sessionId, atMs }`. Returns a
- * handle with `close()`.
+ * `onTurn` is called with `{ kind, profile, text, sessionId, platform, atMs }`;
+ * `onTurnStart` (when supplied) is called for `agent.turn.start` frames.
+ * Returns a handle with `close()`.
  */
 function createOfficeSpeechSubscriber(options) {
   const {
@@ -100,6 +106,7 @@ function createOfficeSpeechSubscriber(options) {
     token,
     channel = DEFAULT_CHANNEL,
     onTurn,
+    onTurnStart,
     hostHeader = "",
     loopbackHostFallback = true,
     log = () => {},
@@ -151,7 +158,11 @@ function createOfficeSpeechSubscriber(options) {
         return;
       }
       try {
-        onTurn?.(turn);
+        if (turn.kind === FRAME_TURN_START_KIND) {
+          onTurnStart?.(turn);
+        } else {
+          onTurn?.(turn);
+        }
       } catch (err) {
         log(`[office-speech] handler failed: ${err.message}`);
       }
@@ -192,6 +203,8 @@ function createOfficeSpeechSubscriber(options) {
 
 module.exports = {
   DEFAULT_CHANNEL,
+  FRAME_KIND,
+  FRAME_TURN_START_KIND,
   HERMES_AGENT_EVENTS_PATH,
   MAX_TURN_AGE_MS,
   buildEventsUrl,

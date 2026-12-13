@@ -566,6 +566,8 @@ describe("hermes-agent bridge", () => {
     const res = await bridge.waitFor((f) => f.type === "res" && f.id === "k1", "models.list");
 
     expect(res.ok).toBe(true);
-    expect(at(res, "payload.models")).not.toHaveLength(0);
+    // Data-driven contract: no roster model and no upstream options means an
+    // explicit empty list, never an invented "hermes" model.
+    expect(at(res, "payload.models")).toEqual([]);
   });
 });

@@ -51,9 +51,22 @@ describe("buildEventsUrl", () => {
 describe("parseTurnFrame", () => {
   it("accepts a well-formed turn", () => {
     expect(parseTurnFrame(frame(), NOW)).toEqual({
+      kind: "agent.turn",
       profile: "pr-fixer",
       text: "Good morning!",
       sessionId: "20260820_104030_9942e6",
+      platform: "",
+      atMs: NOW,
+    });
+  });
+
+  it("accepts a turn-start frame with no preview text", () => {
+    expect(parseTurnFrame(frame({ kind: "agent.turn.start", text: "" }), NOW)).toEqual({
+      kind: "agent.turn.start",
+      profile: "pr-fixer",
+      text: "",
+      sessionId: "20260820_104030_9942e6",
+      platform: "",
       atMs: NOW,
     });
   });
