@@ -53,6 +53,67 @@ describe("hermes3doctor core", () => {
     expect(profiles.demo?.url).toBe("ws://localhost:18789");
   });
 
+  it("prefers a selected profile token over the global gateway token", () => {
+    const runtime = resolveRuntimeContext({
+      settings: { gateway: {
+        adapterType: "hermes-agent",
+        token: "global-token",
+        profiles: { "hermes-agent": { url: "wss://nas.example/ws", token: "profile-token" } },
+      } },
+      upstreamGateway: { url: "", token: "", adapterType: "hermes-agent" },
+      env: process.env,
+    });
+    expect(runtime.token).toBe("profile-token");
+    expect(runtime.profiles["hermes-agent"]?.token).toBe("profile-token");
+  });
+
+  it("falls back to the global gateway token when the selected profile has no token", () => {
+    const runtime = resolveRuntimeContext({
+      settings: { gateway: {
+        adapterType: "hermes-agent",
+        token: "global-token",
+        profiles: { "hermes-agent": { url: "wss://nas.example/ws", token: "  " } },
+      } },
+      upstreamGateway: { url: "", token: "", adapterType: "hermes-agent" },
+      env: process.env,
+    });
+    expect(runtime.token).toBe("global-token");
+    expect(runtime.tokenConfigured).toBe(true);
+  });
+
+  it("keeps the selected token empty when both profile and global tokens are absent", () => {
+    const runtime = resolveRuntimeContext({
+      settings: { gateway: {
+        adapterType: "hermes-agent",
+        token: "",
+        profiles: { "hermes-agent": { url: "wss://nas.example/ws", token: "" } },
+      } },
+      upstreamGateway: { url: "", token: "", adapterType: "hermes-agent" },
+      env: process.env,
+    });
+    expect(runtime.token).toBe("");
+    expect(runtime.tokenConfigured).toBe(false);
+  });
+
+  it("does not inherit the global or another profile token into unselected profiles", () => {
+    const runtime = resolveRuntimeContext({
+      settings: { gateway: {
+        adapterType: "hermes-agent",
+        token: "global-token",
+        profiles: {
+          "hermes-agent": { url: "wss://nas.example/ws", token: "" },
+          demo: { url: "ws://localhost:18789", token: "demo-only-token" },
+          local: { url: "http://localhost:7770", token: "" },
+        },
+      } },
+      upstreamGateway: { url: "", token: "", adapterType: "hermes-agent" },
+      env: process.env,
+    });
+    expect(runtime.profiles["hermes-agent"]?.token).toBe("global-token");
+    expect(runtime.profiles.demo?.token).toBe("demo-only-token");
+    expect(runtime.profiles.local?.token).toBe("");
+  });
+
   it("warns on insecure remote websocket and public studio without access token", () => {
     expect(
       buildGatewayWarnings({

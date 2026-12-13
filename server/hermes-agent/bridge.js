@@ -155,7 +155,31 @@ const toHermes3dCronJobs = (jobs, agentId = AGENT_ID) => {
     .filter((job) => job.id);
 };
 
-/** Used when the backend predates `profiles.list` or the call fails. */
+/**
+ * Build the REST URL for the profile registry from the gateway base URL.
+ *
+ * The user's instruction was to avoid changing the Hermes Agent core, so the
+ * bridge reads the registry Hermes already exposes over HTTP. Accept both
+ * the bare origin and the full `/api/ws` URL that the JSON-RPC client uses.
+ */
+const buildProfilesRestUrl = (baseUrl) => {
+  const raw = typeof baseUrl === "string" ? baseUrl.trim() : "";
+  if (!raw) throw new Error("hermes-agent URL is empty.");
+  const parsed = new URL(raw);
+  if (parsed.protocol === "wss:") parsed.protocol = "https:";
+  if (parsed.protocol === "ws:") parsed.protocol = "http:";
+  const path = parsed.pathname.replace(/\/+$/, "");
+  parsed.pathname = path.endsWith("/api/ws")
+    ? path.slice(0, -"/api/ws".length) + "/api/profiles"
+    : path
+      ? `${path}/api/profiles`
+      : "/api/profiles";
+  parsed.search = "";
+  parsed.hash = "";
+  return parsed.toString();
+};
+
+/** Used when the REST profile registry is unavailable or fails. */
 const fallbackAgent = () => ({
   id: AGENT_ID,
   name: AGENT_NAME,
@@ -470,20 +494,67 @@ function createHermesAgentUpstream(options) {
 
   // --- method dispatch ------------------------------------------------------
 
-  /** Load the fleet once per connection; a backend without profiles keeps one agent. */
+  /** Load the fleet once per connection; REST supplies the roster Hermes 0.19 exposes. */
   const loadAgentRoster = async () => {
     try {
-      const result = await client.request("profiles.list", {}, SESSION_RPC_TIMEOUT_MS);
-      const mapped = toHermes3dAgents(result?.profiles);
+      const profilesUrl = new URL(buildProfilesRestUrl(url));
+      if (profilesUrl.protocol !== "https:") {
+        throw new Error(`Unsupported profiles URL protocol: ${profilesUrl.protocol}`);
+      }
+      const payload = await new Promise((resolve, reject) => {
+        const headers = {
+          Host: "localhost",
+          Connection: "close",
+          Accept: "application/json",
+        };
+        if (typeof token === "string" && token.trim()) {
+          headers.Authorization = `Bearer ${token.trim()}`;
+        }
+        const request = require("node:https").request({
+          protocol: profilesUrl.protocol,
+          hostname: profilesUrl.hostname,
+          servername: profilesUrl.hostname,
+          port: profilesUrl.port || 443,
+          path: `${profilesUrl.pathname}${profilesUrl.search}`,
+          method: "GET",
+          headers,
+          timeout: SESSION_RPC_TIMEOUT_MS,
+        }, (response) => {
+          let body = "";
+          response.setEncoding("utf8");
+          response.on("data", (chunk) => { body += chunk; });
+          response.on("end", () => {
+            if (response.statusCode < 200 || response.statusCode >= 300) {
+              reject(new Error(`HTTP ${response.statusCode}: ${body.slice(0, 300)}`));
+              return;
+            }
+            try {
+              resolve(JSON.parse(body));
+            } catch (err) {
+              reject(new Error(`Invalid /api/profiles JSON: ${errorMessage(err)}`));
+            }
+          });
+          response.on("error", reject);
+        });
+        request.on("timeout", () => request.destroy(new Error("/api/profiles request timed out")));
+        request.on("error", reject);
+        request.end();
+      });
+      const profiles = Array.isArray(payload)
+        ? payload
+        : Array.isArray(payload?.profiles)
+          ? payload.profiles
+          : [];
+      const mapped = toHermes3dAgents(profiles);
       if (mapped.length > 0) {
         agentRoster = mapped;
         defaultAgentId = resolveDefaultAgentId(mapped);
         log(`[hermes-agent] ${mapped.length} profile(s) mapped to agents: ${mapped.map((a) => a.id).join(", ")}`);
         return;
       }
-      log("[hermes-agent] profiles.list returned nothing; using a single agent");
+      log("[hermes-agent] /api/profiles returned no agents; using a single agent");
     } catch (err) {
-      log(`[hermes-agent] profiles.list unavailable (${errorMessage(err)}); using a single agent`);
+      log(`[hermes-agent] /api/profiles unavailable (${errorMessage(err)}); using a single agent`);
     }
   };
 

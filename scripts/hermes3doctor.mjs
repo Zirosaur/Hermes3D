@@ -113,39 +113,75 @@ const checkFail = (category, label, message, actions) => ({
 
 const trim = (value) => (typeof value === "string" ? value.trim() : "");
 
-const probeWebSocket = async (url, timeoutMs = 3500) =>
-  await new Promise((resolve) => {
-    let settled = false;
-    const finish = (result) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      try {
-        socket.close();
-      } catch {}
-      resolve(result);
-    };
-    const socket = new WebSocket(url, { handshakeTimeout: timeoutMs });
-    const timer = setTimeout(
-      () => finish({ ok: false, message: `Timed out after ${timeoutMs}ms.` }),
-      timeoutMs + 250,
-    );
-    socket.once("open", () =>
-      finish({ ok: true, message: "WebSocket handshake succeeded." }),
-    );
-    socket.once("error", (error) =>
-      finish({
-        ok: false,
-        message: formatErrorMessage(error, "WebSocket handshake failed."),
-      }),
-    );
-    socket.once("unexpected-response", (_req, res) =>
-      finish({
-        ok: false,
-        message: `Unexpected HTTP ${res.statusCode ?? "response"} during WebSocket upgrade.`,
-      }),
-    );
-  });
+const probeWebSocket = async (url, { token = "", timeoutMs = 3500 } = {}) => {
+  const parsed = new URL(url);
+  if (parsed.protocol === "https:") parsed.protocol = "wss:";
+  else if (parsed.protocol === "http:") parsed.protocol = "ws:";
+  else if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") {
+    throw new Error(`Unsupported WebSocket URL protocol: ${parsed.protocol}`);
+  }
+  if (!parsed.pathname || parsed.pathname === "/") {
+    parsed.pathname = "/api/ws";
+  } else {
+    parsed.pathname = parsed.pathname.replace(/\/+$/, "");
+  }
+  if (token && !parsed.searchParams.has("token")) {
+    parsed.searchParams.set("token", token);
+  }
+  const probeUrl = parsed.toString();
+
+  const attempt = (hostHeader) =>
+    new Promise((resolve) => {
+      let settled = false;
+      let timer;
+      let socket;
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+          socket?.terminate();
+        } catch {}
+        resolve(result);
+      };
+
+      const options = { handshakeTimeout: timeoutMs };
+      if (hostHeader) options.headers = { Host: hostHeader };
+      socket = new WebSocket(probeUrl, options);
+      timer = setTimeout(
+        () => finish({ ok: false, status: 0, message: `Timed out after ${timeoutMs}ms.` }),
+        timeoutMs + 250,
+      );
+      socket.once("open", () =>
+        finish({ ok: true, status: 101, message: "WebSocket handshake succeeded." }),
+      );
+      socket.once("error", (error) => {
+        const message = formatErrorMessage(error, "WebSocket handshake failed.");
+        const rejectedStatus = message.match(/Unexpected server response:\s*(400|403)\b/i);
+        finish({
+          ok: false,
+          status: rejectedStatus ? Number(rejectedStatus[1]) : 0,
+          message,
+        });
+      });
+      socket.once("unexpected-response", (_req, res) =>
+        finish({
+          ok: false,
+          status: res.statusCode ?? 0,
+          message: `Unexpected HTTP ${res.statusCode ?? "response"} during WebSocket upgrade.`,
+        }),
+      );
+    });
+
+  const initial = await attempt("");
+  if (initial.ok || ![400, 403].includes(initial.status)) return initial;
+
+  const retry = await attempt("localhost");
+  if (retry.ok) {
+    return { ...retry, message: "WebSocket handshake succeeded with Host: localhost after the initial Host was rejected." };
+  }
+  return retry;
+};
 
 const probeHttpJson = async ({ url, headers = {}, timeoutMs = 3500 }) => {
   const controller = new AbortController();
@@ -232,7 +268,7 @@ const probeCustomRuntimeHealth = async (runtimeUrl) => {
   };
 };
 
-const probeProfileHealth = async ({ adapterType, url }) => {
+const probeProfileHealth = async ({ adapterType, url, token = "" }) => {
   if (isCustomRuntimeAdapter(adapterType)) {
     const result = await probeCustomRuntimeHealth(url);
     return {
@@ -241,7 +277,7 @@ const probeProfileHealth = async ({ adapterType, url }) => {
     };
   }
 
-  const result = await probeWebSocket(url);
+  const result = await probeWebSocket(url, { token });
   return {
     ok: result.ok,
     message: result.message,
@@ -423,7 +459,7 @@ async function main() {
     if (!url) continue;
     const isSelected = adapterType === runtimeContext.adapterType;
     const label = `${adapterType} profile${isSelected ? " (selected)" : ""}`;
-    const health = await probeProfileHealth({ adapterType, url });
+    const health = await probeProfileHealth({ adapterType, url, token: trim(profile?.token) });
     checks.push(
       health.ok
         ? checkPass("Profile health", label, `${url} -> ${health.message}`)
