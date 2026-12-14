@@ -15,7 +15,7 @@
  */
 
 const { EventEmitter } = require("node:events");
-const { randomUUID } = require("node:crypto");
+const { createHash, randomUUID } = require("node:crypto");
 
 const { HermesAgentJsonRpcClient, redactUrl } = require("./jsonrpc-client");
 const { createOfficeSpeechSubscriber } = require("./office-speech");
@@ -26,6 +26,7 @@ const {
   toKanbanPatchBody,
   kanbanRequest,
 } = require("./kanban");
+const { restRequest } = require("./rest-client");
 
 /** Mirrors the numeric WebSocket readyState constants the proxy compares against. */
 const CONNECTING = 0;
@@ -202,6 +203,16 @@ const toDisplayName = (name) =>
  *
  * The `profile` field is what routes sessions back; the default profile carries
  * an empty string because omitting `profile` means "launch profile" upstream.
+ *
+ * Launch-alias de-duplication (data-driven, no role/combo names baked in): the
+ * profile flagged `is_default` is Hermes's launch profile, not a desk of its
+ * own. When another profile already resolves to the same live model/provider
+ * (the operator's default simply aliases that role profile — e.g. `default`
+ * and `architect` both on combo `architect`), the default row is folded into
+ * that profile: it becomes the default agent, keeps its own id for session-key
+ * routing, and the launch profile's published turns are re-attributed to it.
+ * With no such duplicate the behaviour is unchanged: `default` stays its own
+ * agent, as upstream-only installs expect.
  */
 const toHermes3dAgents = (profiles) => {
   if (!Array.isArray(profiles)) return [];
@@ -227,9 +238,324 @@ const toHermes3dAgents = (profiles) => {
         provider: asString(p.provider),
         isDefault,
         profile: isDefault ? "" : name,
+        aliasProfile: "",
       };
     });
-  return agents;
+  const launch = agents.find((a) => a.isDefault);
+  if (!launch || !launch.model) return agents;
+  const aliasTarget = agents.find(
+    (a) =>
+      !a.isDefault &&
+      a.model === launch.model &&
+      (!launch.provider || !a.provider || a.provider === launch.provider),
+  );
+  if (!aliasTarget) return agents;
+  aliasTarget.isDefault = true;
+  aliasTarget.aliasProfile = launch.id;
+  return agents.filter((a) => a.id !== launch.id);
+};
+
+/* ------------------------------------------------------------------ *
+ * REST-backed surfaces (config, agent files, cron, profiles, skills,
+ * usage). None of these exist as JSON-RPC methods upstream, so the
+ * bridge maps the Hermes3D gateway methods onto the dashboard REST API
+ * on the same origin. Every mapper below is a pure function so the
+ * unit tests can pin the shapes without a live backend.
+ * ------------------------------------------------------------------ */
+
+/** Agent persona files the UI edits, in the profile home root. */
+const AGENT_FILE_NAMES = new Set([
+  "AGENTS.md",
+  "SOUL.md",
+  "IDENTITY.md",
+  "USER.md",
+  "TOOLS.md",
+  "HEARTBEAT.md",
+  "MEMORY.md",
+]);
+
+const isRecord = (value) =>
+  Boolean(value && typeof value === "object" && !Array.isArray(value));
+
+const asRecord = (value) => (isRecord(value) ? value : null);
+
+const asNumber = (value) => {
+  const n = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(n) ? n : 0;
+};
+
+/**
+ * Optimistic-concurrency hash for a config document. Upstream has no CAS,
+ * so the bridge hashes the canonical JSON of what `config.get` returned and
+ * refuses a write whose baseHash no longer matches that document.
+ */
+const configHashOf = (config) =>
+  createHash("sha256").update(JSON.stringify(config ?? {})).digest("hex");
+
+/** Analytics window in days from the UI's start/end range (default 30). */
+const usageDaysFromRange = (params) => {
+  const start = Date.parse(asString(params?.startDate));
+  const end = Date.parse(asString(params?.endDate));
+  if (Number.isFinite(start) && Number.isFinite(end) && end > start) {
+    return Math.min(366, Math.max(1, Math.ceil((end - start) / 86_400_000)));
+  }
+  const days = asNumber(params?.days);
+  return days > 0 ? Math.min(366, Math.floor(days)) : 30;
+};
+
+/** Parse the JSON document the UI sends as `raw`; {} for anything else. */
+const parseRawJson = (raw) => {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+};
+
+/** Deep-merge `patch` over `base` (objects merge, everything else replaces). */
+const deepMerge = (base, patch) => {
+  if (!isRecord(base) || !isRecord(patch)) return patch;
+  const out = { ...base };
+  for (const [key, value] of Object.entries(patch)) {
+    out[key] = isRecord(value) && isRecord(out[key]) ? deepMerge(out[key], value) : value;
+  }
+  return out;
+};
+
+/** Hermes3D cron schedule -> the schedule string hermes-agent stores. */
+const fromHermes3dSchedule = (schedule) => {
+  if (!isRecord(schedule)) return "";
+  if (schedule.kind === "at") return asString(schedule.at);
+  if (schedule.kind === "cron") return asString(schedule.expr);
+  if (schedule.kind === "every") {
+    const everyMs = asNumber(schedule.everyMs);
+    if (everyMs <= 0) return "";
+    if (everyMs % 86_400_000 === 0) return `every ${everyMs / 86_400_000}d`;
+    if (everyMs % 3_600_000 === 0) return `every ${everyMs / 3_600_000}h`;
+    if (everyMs % 60_000 === 0) return `every ${everyMs / 60_000}m`;
+    return `every ${Math.round(everyMs / 1000)}s`;
+  }
+  return "";
+};
+
+/**
+ * Hermes3D cron create input -> dashboard `CronJobCreate` body. Throws for
+ * shapes upstream cannot represent (main-session targets, system events,
+ * timed-out turns) instead of silently dropping them.
+ */
+const toUpstreamCronCreate = (input) => {
+  const payload = asRecord(input?.payload);
+  if (!payload) throw new Error("Cron job payload is required.");
+  if (payload.kind === "systemEvent") {
+    throw new Error(
+      "Cron jobs targeting the main session (systemEvent) are not supported by hermes-agent; use an isolated agent turn.",
+    );
+  }
+  if (payload.kind !== "agentTurn") {
+    throw new Error(`Unsupported cron payload kind: ${asString(payload.kind) || "(none)"}`);
+  }
+  const message = asString(payload.message);
+  if (!message) throw new Error("Cron job message is required.");
+  const schedule = fromHermes3dSchedule(input?.schedule);
+  if (!schedule) throw new Error("Cron job schedule is required.");
+  const delivery = asRecord(input?.delivery);
+  const deliver =
+    delivery && delivery.mode === "announce"
+      ? asString(delivery.channel) || "local"
+      : "local";
+  return {
+    prompt: message,
+    schedule,
+    name: asString(input?.name),
+    deliver,
+    ...(asString(payload.model) ? { model: asString(payload.model) } : {}),
+  };
+};
+
+/** Kanban-backed tasks get a prefixed id; cron jobs are the office board too. */
+const toHermes3dCronJob = (job, agentId = AGENT_ID) => {
+  const rows = toHermes3dCronJobs([job], agentId);
+  return rows[0] ?? null;
+};
+
+/** Dashboard cron job row -> Hermes3D `CronJobSummary` (either row dialect). */
+const toHermes3dCronJobsFromRest = (jobs, agentId = AGENT_ID) => {
+  if (!Array.isArray(jobs)) return [];
+  const normalized = jobs.map((job) => {
+    if (!isRecord(job)) return job;
+    return {
+      ...job,
+      // REST dialect uses `id` + `prompt`; RPC dialect uses `job_id` + `prompt_preview`.
+      job_id: asString(job.job_id) || asString(job.id),
+      prompt_preview:
+        asString(job.prompt_preview) || asString(job.prompt) || asString(job.name),
+      last_status: asString(job.last_status) || asString(job.lastStatus),
+      next_run_at: asString(job.next_run_at) || asString(job.nextRunAt),
+      last_run_at: asString(job.last_run_at) || asString(job.lastRunAt),
+    };
+  });
+  return toHermes3dCronJobs(normalized, agentId);
+};
+
+/** One hermes-agent skill row -> Hermes3D `SkillStatusEntry` with safe defaults. */
+const toHermes3dSkillEntry = (skill) => {
+  const row = asRecord(skill);
+  if (!row) return null;
+  const name = asString(row.name);
+  if (!name) return null;
+  const emptyReqs = { bins: [], anyBins: [], env: [], config: [], os: [] };
+  const reqs = (value) => ({ ...emptyReqs, ...(isRecord(value) ? value : {}) });
+  const enabled = row.enabled !== false && row.disabled !== true;
+  return {
+    name,
+    description: asString(row.description),
+    source: asString(row.source) || asString(row.provenance) || "agent",
+    bundled: row.bundled === true || asString(row.provenance) === "bundled",
+    filePath: asString(row.filePath) || asString(row.path) || "",
+    baseDir: asString(row.baseDir) || asString(row.dir) || "",
+    skillKey: name,
+    ...(asString(row.primaryEnv) || asString(row.primary_env)
+      ? { primaryEnv: asString(row.primaryEnv) || asString(row.primary_env) }
+      : {}),
+    ...(asString(row.homepage) ? { homepage: asString(row.homepage) } : {}),
+    always: row.always === true,
+    disabled: !enabled,
+    blockedByAllowlist: row.blockedByAllowlist === true,
+    eligible: row.eligible !== false && enabled,
+    requirements: reqs(row.requirements),
+    missing: reqs(row.missing),
+    configChecks: Array.isArray(row.configChecks) ? row.configChecks : [],
+    install: Array.isArray(row.install) ? row.install : [],
+  };
+};
+
+/**
+ * Dashboard usage analytics -> Hermes3D `sessions.usage` / `usage.cost`
+ * shapes. `sessions` rows carry only the token/cost fields the analytics
+ * endpoint actually returns; counts the endpoint does not provide stay zero
+ * rather than being invented.
+ */
+const usageRowsFromAnalytics = (analytics, agents = []) => {
+  const report = asRecord(analytics) ?? {};
+  const daily = Array.isArray(report.daily) ? report.daily : [];
+  const byModel = Array.isArray(report.by_model) ? report.by_model : [];
+  const totals = asRecord(report.totals) ?? {};
+  const agentIdFor = (profile) => {
+    const hit = agents.find((a) => a.id === profile || asString(a.profile) === profile);
+    return hit ? hit.id : profile || "";
+  };
+  const sumDaily = (pick) => daily.reduce((sum, row) => sum + asNumber(pick(asRecord(row) ?? {})), 0);
+
+  const dailyCost = daily
+    .map((row) => {
+      const r = asRecord(row) ?? {};
+      const input = asNumber(r.input_tokens);
+      const output = asNumber(r.output_tokens);
+      const totalCost = asNumber(r.actual_cost) || asNumber(r.estimated_cost);
+      return {
+        date: asString(r.day) || asString(r.date),
+        input,
+        output,
+        cacheRead: asNumber(r.cache_read_tokens),
+        totalTokens: input + output,
+        totalCost,
+        inputCost: 0,
+        outputCost: 0,
+        cacheReadCost: 0,
+        cacheWriteCost: 0,
+        totalCost,
+      };
+    })
+    .filter((row) => row.date);
+
+  const sessions = byModel.map((row, index) => {
+    const r = asRecord(row) ?? {};
+    const input = asNumber(r.input_tokens);
+    const output = asNumber(r.output_tokens);
+    const totalCost = asNumber(r.actual_cost) || asNumber(r.estimated_cost);
+    const model = asString(r.model) || "unknown";
+    const provider = asString(r.billing_provider) || asString(r.provider) || null;
+    const profile = asString(r.profile);
+    return {
+      key: `agent:${agentIdFor(profile)}:usage:${model}:${index}`,
+      label: model,
+      agentId: agentIdFor(profile) || null,
+      channel: "analytics",
+      model,
+      modelProvider: provider,
+      providerOverride: null,
+      origin: provider ? { provider } : null,
+      modelOverride: null,
+      updatedAt: asNumber(r.last_used_at) ? asNumber(r.last_used_at) * 1000 : null,
+      usage: {
+        input,
+        output,
+        cacheRead: asNumber(r.cache_read_tokens),
+        reasoning: asNumber(r.reasoning_tokens),
+        totalTokens: input + output,
+        totalCost,
+        inputCost: 0,
+        outputCost: 0,
+        cacheReadCost: 0,
+        cacheWriteCost: 0,
+        durationMs: 0,
+        messageCounts: {
+          total: 0,
+          user: 0,
+          assistant: 0,
+          toolCalls: asNumber(r.tool_call_count),
+          toolResults: 0,
+          errors: 0,
+        },
+        toolUsage: { totalCalls: asNumber(r.tool_call_count), tools: [] },
+        modelUsage: [
+          {
+            provider,
+            model,
+            count: asNumber(r.api_calls),
+            totals: {
+              input,
+              output,
+              cacheRead: asNumber(r.cache_read_tokens),
+              cacheWrite: 0,
+              totalTokens: input + output,
+              totalCost,
+              inputCost: 0,
+              outputCost: 0,
+              cacheReadCost: 0,
+              cacheWriteCost: 0,
+              durationMs: 0,
+            },
+          },
+        ],
+        dailyBreakdown: dailyCost.map((d) => ({ date: d.date, tokens: d.totalTokens, cost: d.totalCost })),
+        dailyMessageCounts: [],
+      },
+    };
+  });
+
+  const totalInput = asNumber(totals.total_input) || sumDaily((r) => r.input_tokens);
+  const totalOutput = asNumber(totals.total_output) || sumDaily((r) => r.output_tokens);
+  const usageTotals = {
+    input: totalInput,
+    output: totalOutput,
+    cacheRead: asNumber(totals.total_cache_read) || sumDaily((r) => r.cache_read_tokens),
+    cacheWrite: 0,
+    totalTokens: totalInput + totalOutput,
+    totalCost:
+      asNumber(totals.total_actual_cost) ||
+      asNumber(totals.total_estimated_cost) ||
+      dailyCost.reduce((sum, d) => sum + d.totalCost, 0),
+    inputCost: 0,
+    outputCost: 0,
+    cacheReadCost: 0,
+    cacheWriteCost: 0,
+    durationMs: 0,
+  };
+
+  return { sessions, totals: usageTotals, daily: dailyCost };
 };
 
 const resolveDefaultAgentId = (agents) => {
@@ -242,6 +568,11 @@ function createHermesAgentUpstream(options) {
     url,
     token,
     handshakeTimeoutMs,
+    // Test-only seam: pre-resolved profile rows (same shape as the REST
+    // /api/profiles payload). Production callers omit it and the roster is
+    // loaded from REST. The plain-ws fake harness cannot serve that endpoint,
+    // so unit tests inject the roster instead of inventing profiles in prod.
+    rosterProfiles = null,
     log = () => {},
     logError = () => {},
   } = options || {};
@@ -275,8 +606,60 @@ function createHermesAgentUpstream(options) {
    */
   let agentRoster = [fallbackAgent()];
   let defaultAgentId = AGENT_ID;
+  let rosterPromise = null;
+
+  // The roster is loaded once per upstream connection and every roster-backed
+  // method awaits the same promise. Without this gate a fast client can call
+  // agents.list/sessions.list while handleConnect is still awaiting
+  // loadAgentRoster() and receive the single-agent fallback.
+  const ensureRoster = () => {
+    rosterPromise ??= loadAgentRoster();
+    return rosterPromise;
+  };
   /** Optional feed of turns driven from other clients; see ./office-speech.js. */
   let officeSpeech = null;
+  /** requestId -> { runtimeId, sessionKey } for approval.respond routing. */
+  const pendingApprovals = new Map();
+  /**
+   * Test-only seam for the REST surfaces: when set, dashboard REST calls go
+   * through this function instead of the network. Same return contract as
+   * restRequest ({method, path, body} -> parsed JSON). Production omits it.
+   */
+  const { restOverride = null } = options || {};
+  // Analytics is a full-table aggregation upstream; a cold call measured
+  // past the default REST timeout live. Both usage methods share one
+  // in-flight request per window and a short-lived cache so the UI's
+  // parallel sessions.usage + usage.cost calls hit upstream once.
+  const ANALYTICS_TIMEOUT_MS = 60_000;
+  const ANALYTICS_CACHE_TTL_MS = 30_000;
+  const analyticsCache = new Map();
+  const api = (method, path, body, timeoutMs) => {
+    const call = { method, path, body };
+    if (typeof restOverride === "function") return restOverride(call);
+    return restRequest({
+      wsUrl: url,
+      token,
+      useLoopbackHost: client?.usedLoopbackHost,
+      ...(timeoutMs ? { timeoutMs } : {}),
+      ...call,
+    });
+  };
+  const fetchUsageAnalytics = (days) => {
+    const key = String(days);
+    const hit = analyticsCache.get(key);
+    if (hit && Date.now() - hit.at < ANALYTICS_CACHE_TTL_MS) return hit.promise;
+    const promise = api("GET", `/api/analytics/usage?days=${days}`, undefined, ANALYTICS_TIMEOUT_MS)
+      .then((analytics) => {
+        analyticsCache.set(key, { at: Date.now(), promise: Promise.resolve(analytics) });
+        return analytics;
+      })
+      .catch((err) => {
+        analyticsCache.delete(key);
+        throw err;
+      });
+    analyticsCache.set(key, { at: Date.now(), promise });
+    return promise;
+  };
   /** runId -> { sessionKey, runtimeId, buffer, aborted } */
   const activeRuns = new Map();
   /** sessionKey -> runId, so session-scoped events find their run. */
@@ -372,6 +755,31 @@ function createHermesAgentUpstream(options) {
     const created = await client.request("session.create", scope, SESSION_RPC_TIMEOUT_MS);
     log(`[hermes-agent] session for "${sessionKey}" -> profile "${profile || "(default)"}"`);
     return rememberSession(sessionKey, created);
+  };
+
+  /**
+   * Load the stored transcript for a Hermes3D session key via `session.resume`.
+   *
+   * `session.history` keyed by runtime id returns count 0 even after a turn
+   * completes, and it rejects a stored id outright ("session not found"). The
+   * durable transcript lives behind the stored session, so resume it with
+   * `omit_messages: false`. The profile must be sent too — without it the
+   * backend looks the stored session up in the launch namespace and also
+   * answers "session not found". The profile is derived from the live roster
+   * via the agent segment of the key; nothing is hard-coded here.
+   */
+  const loadTranscriptByResume = async (sessionKey, entry) => {
+    const { agentId } = parseSessionKey(sessionKey);
+    const profile = profileForAgent(agentId);
+    return client.request(
+      "session.resume",
+      {
+        session_id: entry.storedId || entry.runtimeId,
+        omit_messages: false,
+        ...(profile ? { profile } : {}),
+      },
+      SESSION_RPC_TIMEOUT_MS,
+    );
   };
 
   // --- upstream event fan-out ----------------------------------------------
@@ -471,14 +879,30 @@ function createHermesAgentUpstream(options) {
         });
         return;
 
-      case "approval.request":
+      case "approval.request": {
+        const requestId = asString(payload?.request_id) || asString(payload?.id);
+        const agentId = parseSessionKey(sessionKey).agentId;
+        if (requestId) {
+          pendingApprovals.set(requestId, { runtimeId: runtimeSessionId, sessionKey });
+        }
         emitEvent("exec.approval.requested", {
-          id: asString(payload?.request_id),
-          request: { command: asString(payload?.command), cwd: asString(payload?.cwd) },
+          id: requestId,
+          request: {
+            command: asString(payload?.command),
+            cwd: asString(payload?.cwd),
+            host: asString(payload?.host),
+            security: asString(payload?.security),
+            ask: asString(payload?.ask),
+            agentId,
+            resolvedPath: asString(payload?.resolvedPath) || asString(payload?.resolved_path),
+            sessionKey,
+            choices: Array.isArray(payload?.choices) ? payload.choices : undefined,
+          },
           createdAtMs: Date.now(),
           expiresAtMs: Date.now() + 120_000,
         });
         return;
+      }
 
       case "error":
         if (!run) return;
@@ -497,6 +921,15 @@ function createHermesAgentUpstream(options) {
 
   /** Load the fleet once per connection; REST supplies the roster Hermes 0.19 exposes. */
   const loadAgentRoster = async () => {
+    if (Array.isArray(rosterProfiles)) {
+      const mapped = toHermes3dAgents(rosterProfiles);
+      if (mapped.length > 0) {
+        agentRoster = mapped;
+        defaultAgentId = resolveDefaultAgentId(mapped);
+        log(`[hermes-agent] ${mapped.length} profile(s) mapped to agents: ${mapped.map((a) => a.id).join(", ")}`);
+        return;
+      }
+    }
     try {
       const profilesUrl = new URL(buildProfilesRestUrl(url));
       if (profilesUrl.protocol !== "https:") {
@@ -566,8 +999,13 @@ function createHermesAgentUpstream(options) {
    * after its profile, so the two line up directly. A turn from a profile this
    * connection does not know about is dropped rather than guessed at.
    */
+  const agentForPublishedProfile = (profile) =>
+    agentRoster.find((a) => a.id === profile)
+    // Turns published under the launch profile belong to its alias desk.
+    ?? agentRoster.find((a) => a.aliasProfile === profile);
+
   const handlePublishedTurn = (turn) => {
-    const agent = agentRoster.find((a) => a.id === turn.profile);
+    const agent = agentForPublishedProfile(turn.profile);
     if (!agent) {
       log(`[office-speech] no agent for profile "${turn.profile}"; turn ignored`);
       return;
@@ -582,7 +1020,7 @@ function createHermesAgentUpstream(options) {
   };
 
   const handlePublishedTurnStart = (turn) => {
-    const agent = agentRoster.find((a) => a.id === turn.profile);
+    const agent = agentForPublishedProfile(turn.profile);
     if (!agent) {
       log(`[office-speech] no agent for profile "${turn.profile}"; turn-start ignored`);
       return;
@@ -608,7 +1046,7 @@ function createHermesAgentUpstream(options) {
   };
 
   const handleConnect = async (id) => {
-    await loadAgentRoster();
+    await ensureRoster();
     // Only worth subscribing once the roster exists to map turns onto.
     startOfficeSpeech();
     const agents = agentRoster.map((a) => ({
@@ -645,10 +1083,22 @@ function createHermesAgentUpstream(options) {
           "exec.approval.resolve",
           "wake",
           "skills.status",
+          "skills.install",
+          "skills.update",
           "models.list",
           "tasks.list",
           "tasks.update",
+          "tasks.create",
+          "tasks.delete",
           "cron.list",
+          "cron.add",
+          "cron.remove",
+          "cron.run",
+          "agents.create",
+          "agents.update",
+          "agents.delete",
+          "sessions.usage",
+          "usage.cost",
         ],
         events: ["chat", "agent", "presence", "heartbeat", "cron", "office.speech", "office.turn.start"],
       },
@@ -663,6 +1113,19 @@ function createHermesAgentUpstream(options) {
 
   const handleMethod = async (method, params, id) => {
     const p = params || {};
+
+    if (
+      method === "agents.list" ||
+      method === "sessions.list" ||
+      method === "sessions.preview" ||
+      method === "sessions.patch" ||
+      method === "chat.send" ||
+      method === "chat.history" ||
+      method === "chat.abort" ||
+      method === "agent.wait"
+    ) {
+      await ensureRoster();
+    }
 
     switch (method) {
       case "agents.list":
@@ -680,23 +1143,269 @@ function createHermesAgentUpstream(options) {
           })),
         });
 
-      case "agents.files.get":
-        return resOk(id, { file: { missing: true } });
+      case "agents.files.get": {
+        const agentId = asString(p.agentId);
+        const name = asString(p.name);
+        if (!agentId || !name) {
+          return resErr(id, "hermes_agent.agent_file_invalid", "agentId and name are required.");
+        }
+        if (!AGENT_FILE_NAMES.has(name)) {
+          return resErr(
+            id,
+            "hermes_agent.agent_file_invalid",
+            `Unsupported agent file: ${name}`,
+          );
+        }
+        await ensureRoster();
+        const agent = agentRoster.find((a) => a.id === agentId);
+        if (!agent) {
+          return resErr(id, "hermes_agent.agent_not_found", `Unknown agent: ${agentId}`);
+        }
+        const workspace = asString(agent.workspace);
+        const filePath = workspace ? `${workspace.replace(/\/+$/, "")}/${name}` : "";
+        if (!filePath) {
+          return resOk(id, {
+            workspace: null,
+            file: { missing: true, content: "", path: null },
+          });
+        }
+        try {
+          const result = await api(
+            "GET",
+            `/api/fs/read-text?path=${encodeURIComponent(filePath)}`,
+          );
+          const text = typeof result?.text === "string" ? result.text : "";
+          return resOk(id, {
+            workspace,
+            file: { missing: false, content: text, path: filePath },
+          });
+        } catch (err) {
+          if (err?.statusCode === 404) {
+            return resOk(id, {
+              workspace,
+              file: { missing: true, content: "", path: filePath },
+            });
+          }
+          return resErr(id, "hermes_agent.agent_file_read_failed", errorMessage(err));
+        }
+      }
 
-      case "agents.files.set":
-        return resOk(id, {});
+      case "agents.files.set": {
+        const agentId = asString(p.agentId);
+        const name = asString(p.name);
+        if (!agentId || !name) {
+          return resErr(id, "hermes_agent.agent_file_invalid", "agentId and name are required.");
+        }
+        if (!AGENT_FILE_NAMES.has(name)) {
+          return resErr(
+            id,
+            "hermes_agent.agent_file_invalid",
+            `Unsupported agent file: ${name}`,
+          );
+        }
+        await ensureRoster();
+        const agent = agentRoster.find((a) => a.id === agentId);
+        if (!agent) {
+          return resErr(id, "hermes_agent.agent_not_found", `Unknown agent: ${agentId}`);
+        }
+        const workspace = asString(agent.workspace);
+        const filePath = workspace ? `${workspace.replace(/\/+$/, "")}/${name}` : "";
+        if (!filePath) {
+          return resErr(
+            id,
+            "hermes_agent.agent_file_write_failed",
+            `Agent ${agentId} has no workspace path.`,
+          );
+        }
+        try {
+          await api("POST", "/api/fs/write-text", {
+            path: filePath,
+            content: typeof p.content === "string" ? p.content : String(p.content ?? ""),
+          });
+          return resOk(id, { ok: true, path: filePath });
+        } catch (err) {
+          return resErr(id, "hermes_agent.agent_file_write_failed", errorMessage(err));
+        }
+      }
 
-      case "config.get":
-        return resOk(id, {
-          config: { gateway: { reload: { mode: "hot" } } },
-          hash: "hermes-agent",
-          exists: true,
-          path: "",
-        });
+      case "agents.create": {
+        const name = asString(p.name);
+        if (!name) {
+          return resErr(id, "hermes_agent.agent_create_failed", "Agent name is required.");
+        }
+        await ensureRoster();
+        try {
+          const result = await api("POST", "/api/profiles", { name });
+          const agentId = asString(result?.name) || asString(result?.agentId);
+          if (!agentId) {
+            return resErr(
+              id,
+              "hermes_agent.agent_create_failed",
+              "hermes-agent did not return the created profile name.",
+            );
+          }
+          rosterPromise = null;
+          await ensureRoster();
+          return resOk(id, {
+            ok: true,
+            agentId,
+            name: agentId,
+            workspace: asString(result?.path) || undefined,
+          });
+        } catch (err) {
+          return resErr(id, "hermes_agent.agent_create_failed", errorMessage(err));
+        }
+      }
 
-      case "config.patch":
-      case "config.set":
-        return resOk(id, { hash: "hermes-agent" });
+      case "agents.update": {
+        const agentId = asString(p.agentId);
+        const name = asString(p.name);
+        if (!agentId || !name) {
+          return resErr(
+            id,
+            "hermes_agent.agent_update_failed",
+            "agentId and name are required.",
+          );
+        }
+        await ensureRoster();
+        const agent = agentRoster.find((a) => a.id === agentId);
+        const profileName = agent ? asString(agent.profile) || agent.id : agentId;
+        if (profileName === "default" || agentId === "default") {
+          return resErr(
+            id,
+            "hermes_agent.agent_update_unsupported",
+            "The default (launch) profile cannot be renamed through Hermes3D.",
+          );
+        }
+        try {
+          const result = await api(
+            "PATCH",
+            `/api/profiles/${encodeURIComponent(profileName)}`,
+            { new_name: name },
+          );
+          rosterPromise = null;
+          await ensureRoster();
+          return resOk(id, {
+            ok: true,
+            id: asString(result?.name) || name,
+            name: asString(result?.name) || name,
+          });
+        } catch (err) {
+          return resErr(id, "hermes_agent.agent_update_failed", errorMessage(err));
+        }
+      }
+
+      case "agents.delete": {
+        const agentId = asString(p.agentId);
+        if (!agentId) {
+          return resErr(id, "hermes_agent.agent_delete_failed", "agentId is required.");
+        }
+        await ensureRoster();
+        const agent = agentRoster.find((a) => a.id === agentId);
+        const profileName = agent ? asString(agent.profile) || agent.id : agentId;
+        if (profileName === "default" || agentId === "default") {
+          return resErr(
+            id,
+            "hermes_agent.agent_delete_unsupported",
+            "The default (launch) profile cannot be deleted through Hermes3D.",
+          );
+        }
+        try {
+          await api("DELETE", `/api/profiles/${encodeURIComponent(profileName)}`);
+          rosterPromise = null;
+          await ensureRoster();
+          return resOk(id, { ok: true, removedBindings: 0 });
+        } catch (err) {
+          if (err?.statusCode === 404) {
+            return resErr(
+              id,
+              "hermes_agent.agent_not_found",
+              `Agent profile not found: ${profileName}`,
+            );
+          }
+          return resErr(id, "hermes_agent.agent_delete_failed", errorMessage(err));
+        }
+      }
+
+      case "config.get": {
+        await ensureRoster();
+        const profile = asString(p.profile);
+        const query = profile ? `?profile=${encodeURIComponent(profile)}` : "";
+        try {
+          const [configResult, rawResult] = await Promise.all([
+            api("GET", `/api/config${query}`),
+            api("GET", `/api/config/raw${query}`),
+          ]);
+          const config = asRecord(configResult) ?? {};
+          return resOk(id, {
+            config,
+            hash: configHashOf(config),
+            exists: true,
+            path: asString(rawResult?.path) || null,
+          });
+        } catch (err) {
+          return resErr(id, "hermes_agent.config_read_failed", errorMessage(err));
+        }
+      }
+
+      case "config.patch": {
+        const patchDoc = parseRawJson(p.raw) ?? (isRecord(p.config) ? p.config : null);
+        if (!patchDoc) {
+          return resErr(
+            id,
+            "hermes_agent.config_patch_invalid",
+            "config.patch requires a JSON object in `raw` (or `config`).",
+          );
+        }
+        const profile = asString(p.profile);
+        const query = profile ? `?profile=${encodeURIComponent(profile)}` : "";
+        try {
+          await ensureRoster();
+          const current = asRecord(await api("GET", `/api/config${query}`)) ?? {};
+          const baseHash = asString(p.baseHash);
+          if (baseHash && baseHash !== configHashOf(current)) {
+            return resErr(
+              id,
+              "hermes_agent.config_changed",
+              "Gateway config changed since last load; re-run config.get.",
+            );
+          }
+          const next = deepMerge(current, patchDoc);
+          await api("PUT", `/api/config${query}`, { config: next });
+          return resOk(id, { hash: configHashOf(next) });
+        } catch (err) {
+          return resErr(id, "hermes_agent.config_patch_failed", errorMessage(err));
+        }
+      }
+
+      case "config.set": {
+        const nextDoc = parseRawJson(p.raw) ?? (isRecord(p.config) ? p.config : null);
+        if (!nextDoc) {
+          return resErr(
+            id,
+            "hermes_agent.config_set_invalid",
+            "config.set requires a JSON object in `raw` (or `config`).",
+          );
+        }
+        const profile = asString(p.profile);
+        const query = profile ? `?profile=${encodeURIComponent(profile)}` : "";
+        try {
+          await ensureRoster();
+          const current = asRecord(await api("GET", `/api/config${query}`)) ?? {};
+          const baseHash = asString(p.baseHash);
+          if (baseHash && baseHash !== configHashOf(current)) {
+            return resErr(
+              id,
+              "hermes_agent.config_changed",
+              "Gateway config changed since last load; re-run config.get.",
+            );
+          }
+          await api("PUT", `/api/config${query}`, { config: nextDoc });
+          return resOk(id, { hash: configHashOf(nextDoc) });
+        } catch (err) {
+          return resErr(id, "hermes_agent.config_set_failed", errorMessage(err));
+        }
+      }
 
       case "sessions.list": {
         // Each profile keeps its own session store, so the stored rows have to
@@ -748,10 +1457,8 @@ function createHermesAgentUpstream(options) {
             const entry = sessions.get(key);
             if (!entry?.runtimeId) return { key, status: "empty", items: [] };
             try {
-              const history = await client.request("session.history", {
-                session_id: entry.runtimeId,
-              });
-              const items = toHermes3dMessages(history?.messages)
+              const resumed = await loadTranscriptByResume(key, entry);
+              const items = toHermes3dMessages(resumed?.messages)
                 .slice(-limit)
                 .map((m) => ({
                   role: m.role,
@@ -865,12 +1572,10 @@ function createHermesAgentUpstream(options) {
         const entry = sessions.get(sessionKey);
         if (!entry?.runtimeId) return resOk(id, { sessionKey, messages: [] });
         try {
-          const history = await client.request("session.history", {
-            session_id: entry.runtimeId,
-          });
-          return resOk(id, { sessionKey, messages: toHermes3dMessages(history?.messages) });
+          const resumed = await loadTranscriptByResume(sessionKey, entry);
+          return resOk(id, { sessionKey, messages: toHermes3dMessages(resumed?.messages) });
         } catch (err) {
-          log(`[hermes-agent] session.history failed: ${errorMessage(err)}`);
+          log(`[hermes-agent] session.resume failed: ${errorMessage(err)}`);
           return resOk(id, { sessionKey, messages: [] });
         }
       }
@@ -907,81 +1612,251 @@ function createHermesAgentUpstream(options) {
       }
 
       case "models.list": {
+        // The picker keys options as  and the roster seeds
+        // each agent with  (e.g. custom:9router/architect),
+        // so every entry MUST carry its provider. Deduping on id alone would
+        // collapse same-id models from different providers and lose the key.
+        const choiceKey = (m) => `${m.provider}/${m.id}`;
+        const dedupe = (list) => [...new Map(list.map((m) => [choiceKey(m), m])).values()];
+        const rosterModels = agentRoster
+          .map((a) => {
+            const modelId = asString(a.model);
+            const provider = asString(a.provider);
+            return modelId && provider ? { id: modelId, name: modelId, provider } : null;
+          })
+          .filter(Boolean);
         try {
           const result = await client.request("model.options", {});
-          const options = Array.isArray(result?.options) ? result.options : [];
-          const models = options
-            .map((o) => asString(o?.id) || asString(o?.slug) || asString(o?.model))
-            .filter(Boolean)
-            .map((modelId) => ({ id: modelId, name: modelId }));
-          const rosterModels = agentRoster
-            .map((a) => asString(a.model))
-            .filter(Boolean)
-            .map((modelId) => ({ id: modelId, name: modelId }));
-          const uniqueModels = [...new Map([...rosterModels, ...models].map((m) => [m.id, m])).values()];
-          return resOk(id, { models: uniqueModels });
+          const providers = Array.isArray(result?.providers) ? result.providers : [];
+          const activeProvider = asString(result?.provider);
+          const models = providers.flatMap((entry) => {
+            const slug = asString(entry?.slug);
+            // The is_current provider is the one sessions actually run on;
+            // prefer its full provider string (custom:9router) over the slug.
+            const provider = entry?.is_current && activeProvider ? activeProvider : slug;
+            if (!provider || !Array.isArray(entry?.models)) return [];
+            return entry.models
+              .map((m) => (typeof m === "string" ? { id: m, name: m, provider } : null))
+              .filter(Boolean);
+          });
+          // Upstream catalogue first so real provider keys win; roster entries
+          // only fill gaps (e.g. a combo the catalogue has not listed yet).
+          return resOk(id, { models: dedupe([...models, ...rosterModels]) });
         } catch {
-          const rosterModels = agentRoster
-            .map((a) => asString(a.model))
-            .filter(Boolean)
-            .map((modelId) => ({ id: modelId, name: modelId }));
-          return resOk(id, { models: [...new Map(rosterModels.map((m) => [m.id, m])).values()] });
+          return resOk(id, { models: dedupe(rosterModels) });
         }
       }
 
       case "skills.status": {
+        await ensureRoster();
+        const agentId = asString(p.agentId);
+        const agent = agentId
+          ? agentRoster.find((a) => a.id === agentId)
+          : agentRoster.find((a) => a.id === defaultAgentId);
+        const profile = agent ? asString(agent.profile) : "";
+        const query = profile ? `?profile=${encodeURIComponent(profile)}` : "";
         try {
-          const result = await client.request("skills.manage", { action: "list" });
-          const skills = Array.isArray(result?.skills) ? result.skills : [];
-          return resOk(id, { skills });
-        } catch {
-          return resOk(id, { skills: [] });
+          const rows = await api("GET", `/api/skills${query}`);
+          const skills = (Array.isArray(rows) ? rows : [])
+            .map(toHermes3dSkillEntry)
+            .filter(Boolean);
+          const workspace = agent ? asString(agent.workspace) : "";
+          return resOk(id, {
+            workspaceDir: workspace,
+            managedSkillsDir: workspace ? `${workspace.replace(/\/+$/, "")}/skills` : "",
+            skills,
+          });
+        } catch (err) {
+          return resErr(id, "hermes_agent.skills_status_failed", errorMessage(err));
         }
+      }
+
+      case "skills.update": {
+        const skillKey = asString(p.skillKey) || asString(p.name);
+        if (!skillKey) {
+          return resErr(id, "hermes_agent.skill_update_failed", "skillKey is required.");
+        }
+        if (typeof p.apiKey === "string" && p.apiKey) {
+          return resErr(
+            id,
+            "hermes_agent.skill_update_unsupported",
+            "Saving per-skill API keys is not supported by hermes-agent through this bridge; set credentials in the profile .env instead.",
+          );
+        }
+        if (typeof p.enabled !== "boolean") {
+          return resErr(
+            id,
+            "hermes_agent.skill_update_failed",
+            "skills.update requires `enabled` (or an apiKey) on this backend.",
+          );
+        }
+        await ensureRoster();
+        const profile = asString(p.profile);
+        try {
+          await api("PUT", "/api/skills/toggle", {
+            name: skillKey,
+            enabled: p.enabled,
+            ...(profile ? { profile } : {}),
+          });
+          return resOk(id, { ok: true, skillKey, config: {} });
+        } catch (err) {
+          return resErr(id, "hermes_agent.skill_update_failed", errorMessage(err));
+        }
+      }
+
+      case "skills.install": {
+        return resErr(
+          id,
+          "hermes_agent.skill_install_unsupported",
+          "Guided dependency installs (skills.install) have no hermes-agent equivalent; install the skill from the hub or with `hermes skills install`.",
+        );
       }
 
       case "cron.list": {
         try {
-          // cron.manage reads the launch profile's scheduler, so the jobs
-          // belong to whichever agent that profile maps to.
-          const result = await client.request("cron.manage", { action: "list" });
-          return resOk(id, { jobs: toHermes3dCronJobs(result?.jobs, defaultAgentId) });
+          const result = await api("GET", "/api/cron/jobs?profile=all");
+          const rows = Array.isArray(result) ? result : [];
+          return resOk(id, { jobs: toHermes3dCronJobsFromRest(rows, defaultAgentId) });
         } catch (err) {
-          log(`[hermes-agent] cron.manage failed: ${errorMessage(err)}`);
-          return resOk(id, { jobs: [] });
+          try {
+            // Fallback for backends without the dashboard cron endpoints.
+            const rpc = await client.request("cron.manage", { action: "list" });
+            return resOk(id, { jobs: toHermes3dCronJobs(rpc?.jobs, defaultAgentId) });
+          } catch {
+            log(`[hermes-agent] cron list failed: ${errorMessage(err)}`);
+            return resOk(id, { jobs: [] });
+          }
         }
       }
 
-      case "exec.approvals.get":
-        return resOk(id, {
-          path: "",
-          exists: true,
-          hash: "hermes-agent",
-          file: {
-            version: 1,
-            defaults: { security: "full", ask: "off", autoAllowSkills: true },
-            agents: {},
-          },
-        });
+      case "cron.add": {
+        let body;
+        try {
+          body = toUpstreamCronCreate(p);
+        } catch (err) {
+          return resErr(id, "hermes_agent.cron_create_invalid", errorMessage(err));
+        }
+        const agentId = asString(p.agentId) || defaultAgentId;
+        await ensureRoster();
+        const agent = agentRoster.find((a) => a.id === agentId) ??
+          agentRoster.find((a) => a.id === defaultAgentId);
+        const profile = agent ? asString(agent.profile) : "";
+        const query = profile ? `?profile=${encodeURIComponent(profile)}` : "";
+        try {
+          const created = await api("POST", `/api/cron/jobs${query}`, body);
+          const job = toHermes3dCronJob(created, agent?.id ?? agentId);
+          if (!job) {
+            return resErr(
+              id,
+              "hermes_agent.cron_create_failed",
+              "hermes-agent did not return the created cron job.",
+            );
+          }
+          return resOk(id, job);
+        } catch (err) {
+          return resErr(id, "hermes_agent.cron_create_failed", errorMessage(err));
+        }
+      }
 
-      case "exec.approvals.set":
-        return resOk(id, { hash: "hermes-agent" });
+      case "cron.remove": {
+        const jobId = asString(p.id) || asString(p.jobId);
+        if (!jobId) {
+          return resErr(id, "hermes_agent.cron_remove_failed", "Cron job id is required.");
+        }
+        try {
+          await api("DELETE", `/api/cron/jobs/${encodeURIComponent(jobId)}`);
+          return resOk(id, { ok: true, removed: true });
+        } catch (err) {
+          if (err?.statusCode === 404) {
+            return resOk(id, { ok: true, removed: false });
+          }
+          return resErr(id, "hermes_agent.cron_remove_failed", errorMessage(err));
+        }
+      }
+
+      case "cron.run": {
+        const jobId = asString(p.id) || asString(p.jobId);
+        if (!jobId) {
+          return resErr(id, "hermes_agent.cron_run_failed", "Cron job id is required.");
+        }
+        try {
+          await api("POST", `/api/cron/jobs/${encodeURIComponent(jobId)}/trigger`);
+          return resOk(id, { ok: true, ran: true });
+        } catch (err) {
+          if (err?.statusCode === 404) {
+            return resOk(id, { ok: false });
+          }
+          return resErr(id, "hermes_agent.cron_run_failed", errorMessage(err));
+        }
+      }
+
+      case "exec.approvals.get": {
+        // hermes-agent has no approvals-file store; report the launch
+        // profile's real approvals mode from config instead of inventing a
+        // per-agent file. Writes are refused below rather than faked.
+        try {
+          const config = asRecord(await api("GET", "/api/config")) ?? {};
+          const mode = asString(asRecord(config.approvals)?.mode) || "manual";
+          const security =
+            mode === "off" ? "full" : mode === "smart" ? "allowlist" : "allowlist";
+          return resOk(id, {
+            path: "",
+            exists: true,
+            hash: configHashOf({ approvals: config.approvals ?? {} }),
+            file: {
+              version: 1,
+              defaults: { security, ask: mode === "off" ? "off" : "on-miss", autoAllowSkills: true },
+              agents: {},
+            },
+          });
+        } catch (err) {
+          return resErr(id, "hermes_agent.exec_approvals_read_failed", errorMessage(err));
+        }
+      }
+
+      case "exec.approvals.set": {
+        return resErr(
+          id,
+          "hermes_agent.exec_approvals_unsupported",
+          "Per-agent exec approval policies are not supported by hermes-agent; approval behaviour is governed by the profile approvals.mode config.",
+        );
+      }
 
       case "exec.approval.resolve": {
         const requestId = asString(p.id);
         const decision = asString(p.decision, "deny");
-        const runtimeId = [...sessions.values()][0]?.runtimeId;
-        if (requestId && runtimeId) {
-          try {
-            await client.request("approval.respond", {
-              session_id: runtimeId,
-              request_id: requestId,
-              choice: decision === "allow" ? "once" : "deny",
-            });
-          } catch (err) {
-            log(`[hermes-agent] approval.respond failed: ${errorMessage(err)}`);
-          }
+        const pending = requestId ? pendingApprovals.get(requestId) : null;
+        if (!requestId || !pending) {
+          return resErr(
+            id,
+            "hermes_agent.approval_not_found",
+            `Unknown or expired approval request: ${requestId || "(none)"}`,
+          );
         }
-        return resOk(id, { ok: true });
+        const choice =
+          decision === "allow-once"
+            ? "once"
+            : decision === "allow-always"
+              ? "always"
+              : "deny";
+        try {
+          await client.request("approval.respond", {
+            session_id: pending.runtimeId,
+            request_id: requestId,
+            choice,
+          });
+          pendingApprovals.delete(requestId);
+          emitEvent("exec.approval.resolved", {
+            id: requestId,
+            decision,
+            resolvedBy: "hermes3d",
+            ts: Date.now(),
+          });
+          return resOk(id, { ok: true });
+        } catch (err) {
+          log(`[hermes-agent] approval.respond failed: ${errorMessage(err)}`);
+          return resErr(id, "hermes_agent.approval_resolve_failed", errorMessage(err));
+        }
       }
 
       // Kanban is built into hermes-agent — the board rides the same origin
@@ -1039,9 +1914,113 @@ function createHermesAgentUpstream(options) {
         }
       }
 
+      case "tasks.create": {
+        const title = asString(p.title);
+        if (!title) {
+          return resErr(id, "hermes_agent.tasks_create_failed", "Task title is required.");
+        }
+        try {
+          const result = await kanbanRequest({
+            wsUrl: url,
+            token,
+            useLoopbackHost: client.usedLoopbackHost,
+            method: "POST",
+            path: "/tasks",
+            body: {
+              title,
+              ...(typeof p.description === "string" && p.description
+                ? { body: p.description }
+                : {}),
+              ...(asString(p.assignedAgentId) ? { assignee: asString(p.assignedAgentId) } : {}),
+            },
+          });
+          const record = toHermes3dKanbanTaskRecord(result?.task);
+          if (!record) {
+            return resErr(
+              id,
+              "hermes_agent.tasks_create_failed",
+              "hermes-agent did not return the created task.",
+            );
+          }
+          if (p.status && p.status !== "inbox") {
+            try {
+              const patched = await kanbanRequest({
+                wsUrl: url,
+                token,
+                useLoopbackHost: client.usedLoopbackHost,
+                method: "PATCH",
+                path: `/tasks/${encodeURIComponent(record.id.slice(KANBAN_TASK_ID_PREFIX.length))}`,
+                body: toKanbanPatchBody({ status: p.status }),
+              });
+              return resOk(id, toHermes3dKanbanTaskRecord(patched?.task) ?? record);
+            } catch {
+              return resOk(id, record);
+            }
+          }
+          return resOk(id, record);
+        } catch (err) {
+          return resErr(id, "hermes_agent.tasks_create_failed", errorMessage(err));
+        }
+      }
+
+      case "tasks.delete": {
+        const rawId = asString(p.id);
+        if (!rawId.startsWith(KANBAN_TASK_ID_PREFIX)) {
+          return resErr(
+            id,
+            "hermes_agent.tasks_delete_unsupported",
+            "Only Hermes kanban tasks can be deleted on this backend.",
+          );
+        }
+        const taskId = rawId.slice(KANBAN_TASK_ID_PREFIX.length);
+        try {
+          await kanbanRequest({
+            wsUrl: url,
+            token,
+            useLoopbackHost: client.usedLoopbackHost,
+            method: "DELETE",
+            path: `/tasks/${encodeURIComponent(taskId)}`,
+          });
+          return resOk(id, { ok: true, removed: true });
+        } catch (err) {
+          if (err?.statusCode === 404) {
+            return resOk(id, { ok: true, removed: false });
+          }
+          return resErr(id, "hermes_agent.tasks_delete_failed", errorMessage(err));
+        }
+      }
+
+      case "sessions.usage": {
+        await ensureRoster();
+        try {
+          const days = usageDaysFromRange(p);
+          const analytics = await fetchUsageAnalytics(days);
+          const { sessions, totals } = usageRowsFromAnalytics(analytics, agentRoster);
+          return resOk(id, { sessions, totals });
+        } catch (err) {
+          return resErr(id, "hermes_agent.sessions_usage_failed", errorMessage(err));
+        }
+      }
+
+      case "usage.cost": {
+        await ensureRoster();
+        try {
+          const days = usageDaysFromRange(p);
+          const analytics = await fetchUsageAnalytics(days);
+          const { daily } = usageRowsFromAnalytics(analytics, agentRoster);
+          return resOk(id, { daily });
+        } catch (err) {
+          return resErr(id, "hermes_agent.usage_cost_failed", errorMessage(err));
+        }
+      }
+
       default:
         log(`[hermes-agent] unhandled method: ${method}`);
-        return resOk(id, {});
+        return resErr(
+          id,
+          "hermes_agent.method_not_implemented",
+          `Method not implemented on this backend: ${method}`,
+        );
     }
   };
 
@@ -1117,7 +2096,18 @@ module.exports = {
   createHermesAgentUpstream,
   toHermes3dMessages,
   toHermes3dCronJobs,
+  toHermes3dCronJobsFromRest,
+  toHermes3dCronJob,
+  toUpstreamCronCreate,
+  fromHermes3dSchedule,
   toHermes3dSchedule,
+  toHermes3dSkillEntry,
+  usageRowsFromAnalytics,
+  usageDaysFromRange,
+  configHashOf,
+  parseRawJson,
+  deepMerge,
+  AGENT_FILE_NAMES,
   toHermes3dAgents,
   resolveDefaultAgentId,
   MAIN_SESSION_KEY,

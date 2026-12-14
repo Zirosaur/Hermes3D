@@ -2660,13 +2660,13 @@ export function OfficeScreen({
         const startAtMs = (event.payload as { atMs?: number } | null)?.atMs;
         if (startAgentId) {
           dispatch({
-            type: "agents/update",
+            type: "updateAgent",
             agentId: startAgentId,
             patch: {
               status: "running",
               lastActivityAt: typeof startAtMs === "number" ? startAtMs : Date.now(),
             },
-          } as never);
+          });
         }
         return;
       }
@@ -2682,7 +2682,7 @@ export function OfficeScreen({
           const agentId = (event.payload as { agentId?: string } | null)?.agentId || speech.id;
           if (agentId) {
             dispatch({
-              type: "agents/update",
+              type: "updateAgent",
               agentId,
               patch: {
                 status: "idle",
@@ -2690,7 +2690,7 @@ export function OfficeScreen({
                 latestPreview: speech.text,
                 lastActivityAt: speech.ts,
               },
-            } as never);
+            });
           }
         }
         return;

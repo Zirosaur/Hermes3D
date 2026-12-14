@@ -19,6 +19,11 @@ import {
   summarizeChecks,
 } from "../../scripts/lib/hermes3doctor-core.mjs";
 
+type RuntimeProfile = { url: string; token: string };
+type RuntimeContextLike = { profiles?: Record<string, RuntimeProfile> };
+const profilesOf = (runtime: unknown): Record<string, RuntimeProfile> =>
+  ((runtime as RuntimeContextLike).profiles ?? {}) as Record<string, RuntimeProfile>;
+
 describe("hermes3doctor core", () => {
   it("resolves selected runtime from settings profiles", () => {
     const runtime = resolveRuntimeContext({
@@ -64,7 +69,7 @@ describe("hermes3doctor core", () => {
       env: process.env,
     });
     expect(runtime.token).toBe("profile-token");
-    expect(runtime.profiles["hermes-agent"]?.token).toBe("profile-token");
+    expect(profilesOf(runtime)["hermes-agent"]?.token).toBe("profile-token");
   });
 
   it("falls back to the global gateway token when the selected profile has no token", () => {
@@ -109,9 +114,9 @@ describe("hermes3doctor core", () => {
       upstreamGateway: { url: "", token: "", adapterType: "hermes-agent" },
       env: process.env,
     });
-    expect(runtime.profiles["hermes-agent"]?.token).toBe("global-token");
-    expect(runtime.profiles.demo?.token).toBe("demo-only-token");
-    expect(runtime.profiles.local?.token).toBe("");
+    expect(profilesOf(runtime)["hermes-agent"]?.token).toBe("global-token");
+    expect(profilesOf(runtime).demo?.token).toBe("demo-only-token");
+    expect(profilesOf(runtime).local?.token).toBe("");
   });
 
   it("warns on insecure remote websocket and public studio without access token", () => {

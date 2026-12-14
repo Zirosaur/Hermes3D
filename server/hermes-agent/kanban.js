@@ -164,11 +164,13 @@ const kanbanRequest = ({ wsUrl, token, useLoopbackHost, method, path, body }) =>
       {
         protocol: origin.protocol,
         hostname: origin.hostname,
+        servername: origin.hostname,
         port: origin.port || undefined,
         method,
         path: `/api/plugins/kanban${path}`,
         headers: {
           Accept: "application/json",
+          Connection: "close",
           "X-Hermes-Session-Token": String(token ?? ""),
           ...(payload
             ? {
@@ -176,7 +178,7 @@ const kanbanRequest = ({ wsUrl, token, useLoopbackHost, method, path, body }) =>
                 "Content-Length": Buffer.byteLength(payload),
               }
             : {}),
-          ...(useLoopbackHost ? { Host: "127.0.0.1" } : {}),
+          ...(useLoopbackHost ? { Host: "localhost" } : {}),
         },
       },
       (response) => {

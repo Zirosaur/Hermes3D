@@ -168,20 +168,51 @@ function createOfficeSpeechSubscriber(options) {
       }
     });
 
+    const retryWithLoopbackHost = (detail) => {
+      if (closed || host || triedLoopbackHost || !loopbackHostFallback) return false;
+      triedLoopbackHost = true;
+      log(
+        `[office-speech] backend refused the Host header (${detail}); ` +
+          `retrying once with Host: ${LOOPBACK_HOST_HEADER}`,
+      );
+      try {
+        ws.removeAllListeners();
+        ws.on("error", () => {});
+        ws.terminate();
+      } catch {
+        // Already gone.
+      }
+      setImmediate(() => open(LOOPBACK_HOST_HEADER));
+      return true;
+    };
+
     ws.on("close", (code) => {
       if (closed) return;
-      // A loopback-bound backend refuses a foreign Host; retry once the way
-      // the JSON-RPC client does before falling back to plain reconnects.
-      if (code === 4403 && loopbackHostFallback && !host && !triedLoopbackHost) {
-        triedLoopbackHost = true;
-        open(LOOPBACK_HOST_HEADER);
+      // A loopback-bound backend refuses a foreign Host with a 4403 close
+      // (post-accept guard); retry once the way the JSON-RPC client does.
+      if (code === 4403 && retryWithLoopbackHost(`close ${code}`)) return;
+      log(`[office-speech] connection closed (${code}); scheduling reconnect`);
+      scheduleReconnect();
+    });
+
+    // The same Host refusal can also arrive as a plain HTTP rejection of the
+    // upgrade itself (pre-accept guard): there the `ws` library surfaces
+    // `unexpected-response`, never the 4403 close. Without this handler the
+    // failure collapses into an opaque 1006 and the reconnect loop repeats
+    // with the same refused Host forever.
+    ws.on("unexpected-response", (_req, res) => {
+      const status = res?.statusCode;
+      log(`[office-speech] upgrade rejected with HTTP ${status}`);
+      if ((status === 400 || status === 403) && retryWithLoopbackHost(`HTTP ${status}`)) {
         return;
       }
       scheduleReconnect();
     });
 
-    ws.on("error", () => {
-      // `close` always follows, which is where reconnects are scheduled.
+    ws.on("error", (err) => {
+      // `close` always follows, which is where reconnects are scheduled; log
+      // here so a rejection is never silent.
+      log(`[office-speech] socket error: ${err?.message || err}`);
     });
   }
 
