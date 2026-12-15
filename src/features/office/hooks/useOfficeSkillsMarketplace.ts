@@ -351,7 +351,7 @@ export const useOfficeSkillsMarketplace = ({
           percent: 62,
           message: "Enabling task-manager for this gateway.",
         });
-        await updateSkill(client, { skillKey: packagedSkill.skillKey, enabled: true });
+        await updateSkill(client, { skillKey: packagedSkill.skillKey, agentId: targetAgentId, enabled: true });
         params.onProgress?.({
           percent: 78,
           message: "Enabling task-manager for the main agent.",
@@ -417,8 +417,8 @@ export const useOfficeSkillsMarketplace = ({
         successMessage: enabled
           ? "Skill enabled for this gateway."
           : "Skill disabled for this gateway.",
-        run: async () => {
-          await updateSkill(client, { skillKey, enabled });
+        run: async (agentId) => {
+          await updateSkill(client, { skillKey, agentId, enabled });
         },
       });
     },

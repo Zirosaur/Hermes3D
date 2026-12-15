@@ -276,7 +276,7 @@ export function PlaybooksPanel({
   }, [activeTemplate, agentById, client, cronEnabled, loadJobs, nameOverride, selectedAgentId]);
 
   const handleRunNow = useCallback(
-    async (jobId: string) => {
+    async (jobId: string, agentId?: string) => {
       if (!cronEnabled) {
         setError("This runtime does not expose scheduled playbooks.");
         return;
@@ -285,7 +285,7 @@ export function PlaybooksPanel({
       setError(null);
       setActionMessage(null);
       try {
-        const result = await runCronJobNow(client, jobId);
+        const result = await runCronJobNow(client, jobId, agentId);
         setActionMessage(result.ok ? "Playbook triggered." : "Playbook trigger failed.");
         await loadJobs();
       } catch (err) {
@@ -298,7 +298,7 @@ export function PlaybooksPanel({
   );
 
   const handleDelete = useCallback(
-    async (jobId: string) => {
+    async (jobId: string, agentId?: string) => {
       if (!cronEnabled) {
         setError("This runtime does not expose scheduled playbooks.");
         return;
@@ -307,7 +307,7 @@ export function PlaybooksPanel({
       setError(null);
       setActionMessage(null);
       try {
-        const result = await removeCronJob(client, jobId);
+        const result = await removeCronJob(client, jobId, agentId);
         setActionMessage(result.ok && result.removed ? "Playbook removed." : "Playbook was not removed.");
         await loadJobs();
       } catch (err) {
@@ -457,7 +457,7 @@ export function PlaybooksPanel({
                     <div className="mt-3 flex gap-2">
                       <button
                         type="button"
-                        onClick={() => void handleRunNow(job.id)}
+                        onClick={() => void handleRunNow(job.id, job.agentId)}
                         disabled={runBusyJobId === job.id || deleteBusyJobId === job.id}
                         className="rounded border border-amber-500/25 bg-amber-500/10 px-2 py-1 font-mono text-[10px] uppercase tracking-[0.16em] text-amber-200 transition-colors hover:border-amber-400/50 hover:text-amber-100 disabled:cursor-not-allowed disabled:opacity-50"
                       >
@@ -465,7 +465,7 @@ export function PlaybooksPanel({
                       </button>
                       <button
                         type="button"
-                        onClick={() => void handleDelete(job.id)}
+                        onClick={() => void handleDelete(job.id, job.agentId)}
                         disabled={deleteBusyJobId === job.id || runBusyJobId === job.id}
                         className="rounded border border-rose-500/25 bg-rose-500/10 px-2 py-1 font-mono text-[10px] uppercase tracking-[0.16em] text-rose-200 transition-colors hover:border-rose-400/50 hover:text-rose-100 disabled:cursor-not-allowed disabled:opacity-50"
                       >

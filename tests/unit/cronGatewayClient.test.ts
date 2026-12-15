@@ -91,8 +91,8 @@ describe("cron gateway client", () => {
 
     await expect(removeCronJobsForAgent(client, "agent-1")).resolves.toBe(1);
     expect(client.call).toHaveBeenCalledWith("cron.list", { includeDisabled: true });
-    expect(client.call).toHaveBeenCalledWith("cron.remove", { id: "job-1" });
-    expect(client.call).toHaveBeenCalledWith("cron.remove", { id: "job-3" });
+    expect(client.call).toHaveBeenCalledWith("cron.remove", { id: "job-1", agentId: "agent-1" });
+    expect(client.call).toHaveBeenCalledWith("cron.remove", { id: "job-3", agentId: "agent-1" });
   });
 
   it("throws_when_agent_id_missing_for_bulk_remove", async () => {

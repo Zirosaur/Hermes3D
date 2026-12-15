@@ -187,7 +187,11 @@ export const resolveRuntimeContext = ({
 
   const upstreamUrl = trimString(upstreamGateway?.url);
   const selectedProfile = profiles[adapterType]
-    ? profiles[adapterType]
+    ? {
+        ...profiles[adapterType],
+        token:
+          profiles[adapterType].token || trimString(gateway?.token),
+      }
     : upstreamUrl
       ? {
           url: upstreamUrl,
@@ -197,7 +201,7 @@ export const resolveRuntimeContext = ({
           url: DEFAULT_GATEWAY_URL_BY_ADAPTER[adapterType],
           token: "",
         };
-  if (selectedProfile?.url && !profiles[adapterType]) {
+  if (selectedProfile?.url) {
     profiles[adapterType] = {
       url: selectedProfile.url,
       token: selectedProfile.token ?? "",

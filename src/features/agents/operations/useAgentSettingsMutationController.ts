@@ -543,7 +543,7 @@ export function useAgentSettingsMutationController(params: UseAgentSettingsMutat
       setCronRunBusyJobId(resolvedJobId);
       setSettingsCronError(null);
       try {
-        await runCronJobNow(params.client, resolvedJobId);
+        await runCronJobNow(params.client, resolvedJobId, resolvedAgentId);
         await loadCronJobsForSettingsAgent(resolvedAgentId);
       } catch (err) {
         const message = err instanceof Error ? err.message : "Failed to run schedule.";
@@ -578,7 +578,7 @@ export function useAgentSettingsMutationController(params: UseAgentSettingsMutat
       setCronDeleteBusyJobId(resolvedJobId);
       setSettingsCronError(null);
       try {
-        const result = await removeCronJob(params.client, resolvedJobId);
+        const result = await removeCronJob(params.client, resolvedJobId, resolvedAgentId);
         if (result.ok && result.removed) {
           setSettingsCronJobs((jobs) => jobs.filter((job) => job.id !== resolvedJobId));
         }
@@ -1022,6 +1022,7 @@ export function useAgentSettingsMutationController(params: UseAgentSettingsMutat
         run: async () => {
           await updateSkill(params.client, {
             skillKey: normalizedSkillKey,
+            agentId,
             enabled,
           });
           return {

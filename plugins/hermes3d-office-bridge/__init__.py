@@ -6,10 +6,11 @@ needs to know when an agent replied and what it said. Message events on the
 JSON-RPC gateway are delivered only to the client that submitted the prompt, so
 an office watching from the outside sees nothing when you chat somewhere else.
 
-This plugin closes that gap from inside the backend. It observes every finished
-turn through ``post_llm_call`` and republishes a small frame on the dashboard's
-event bus, which fans out to any subscriber. Chat wherever you like — the
-desktop app, the TUI, the CLI — and the office animates it.
+This plugin closes that gap from inside the backend. It observes every turn
+through ``pre_llm_call`` (start) and ``post_llm_call`` (finished) and republishes
+small frames on the dashboard's event bus, which fans out to any subscriber.
+Chat wherever you like — the desktop app, the TUI, the CLI — and the office
+animates it.
 
 Install it into each profile you want on screen; plugins are scoped to a
 ``HERMES_HOME``, so a profile without it stays silent. See ``install.sh``.
@@ -33,7 +34,7 @@ _log = logging.getLogger(__name__)
 FRAME_VERSION = 1
 
 DEFAULT_HOST = "127.0.0.1"
-DEFAULT_PORT = 9119
+DEFAULT_PORT = 9120
 DEFAULT_CHANNEL = "hermes3d"
 
 # The office shows a short preview, not a transcript. Truncating keeps a long
@@ -50,8 +51,9 @@ def build_turn_frame(
     session_id: str = "",
     platform: str = "",
     at_ms: Optional[int] = None,
+    kind: str = "agent.turn",
 ) -> dict:
-    """Build the wire frame for one finished turn.
+    """Build the wire frame for one turn event.
 
     ``profile`` is the agent identity: Hermes3D names each character after the
     backend profile it represents, so the two line up without a lookup table.
@@ -61,13 +63,57 @@ def build_turn_frame(
         body = body[:MAX_TEXT_CHARS].rstrip() + "…"
     return {
         "v": FRAME_VERSION,
-        "kind": "agent.turn",
+        "kind": kind or "agent.turn",
         "profile": profile or "",
         "text": body,
         "sessionId": session_id or "",
         "platform": platform or "",
         "atMs": int(at_ms if at_ms is not None else time.time() * 1000),
     }
+
+
+def build_turn_start_frame(
+    *,
+    profile: str,
+    text: str = "",
+    session_id: str = "",
+    platform: str = "",
+    at_ms: Optional[int] = None,
+) -> dict:
+    """Build the wire frame for a turn that has just started."""
+    return build_turn_frame(
+        profile=profile,
+        text=text,
+        session_id=session_id,
+        platform=platform,
+        at_ms=at_ms,
+        kind="agent.turn.start",
+    )
+
+
+def build_turn_end_frame(
+    *,
+    profile: str,
+    text: str = "",
+    session_id: str = "",
+    platform: str = "",
+    at_ms: Optional[int] = None,
+) -> dict:
+    """Build the terminal frame for a finished turn.
+
+    Published even when the assistant text is empty (tool-only turn, error,
+    or a silently dropped response): office subscribers mark the profile
+    `running` on `agent.turn.start`, and without a terminal frame nothing
+    ever marks it idle again.
+    """
+    return build_turn_frame(
+        profile=profile,
+        text=text,
+        session_id=session_id,
+        platform=platform,
+        at_ms=at_ms,
+        kind="agent.turn.end",
+    )
 
 
 def build_publish_url(*, host: str, port: int, channel: str, token: str) -> str:
@@ -156,20 +202,50 @@ def _resolve_profile() -> str:
         return ""
 
 
+def _handle_pre_llm_call(**kwargs: Any) -> None:
+    if _publisher is None:
+        return None
+    try:
+        frame = build_turn_start_frame(
+            profile=_resolve_profile(),
+            text=str(kwargs.get("user_message") or ""),
+            session_id=str(kwargs.get("session_id") or ""),
+            platform=str(kwargs.get("platform") or ""),
+        )
+        _publisher.publish(frame)
+    except Exception as exc:
+        # An office that cannot draw is never a reason to disturb a turn.
+        _log.debug("hermes3d-office-bridge: turn-start publish skipped: %s", exc)
+    return None
+
+
 def _handle_post_llm_call(**kwargs: Any) -> None:
     if _publisher is None:
         return
     try:
         text = str(kwargs.get("assistant_response") or "").strip()
-        if not text:
-            return
-        frame = build_turn_frame(
-            profile=_resolve_profile(),
-            text=text,
-            session_id=str(kwargs.get("session_id") or ""),
-            platform=str(kwargs.get("platform") or ""),
-        )
-        _publisher.publish(frame)
+        profile = _resolve_profile()
+        session_id = str(kwargs.get("session_id") or "")
+        platform = str(kwargs.get("platform") or "")
+        if text:
+            _publisher.publish(
+                build_turn_frame(
+                    profile=profile,
+                    text=text,
+                    session_id=session_id,
+                    platform=platform,
+                )
+            )
+        else:
+            # Terminal frame so subscribers waiting on a turn-start can
+            # return the desk to idle instead of leaving it `running`.
+            _publisher.publish(
+                build_turn_end_frame(
+                    profile=profile,
+                    session_id=session_id,
+                    platform=platform,
+                )
+            )
     except Exception as exc:
         # An office that cannot draw is never a reason to disturb a turn.
         _log.debug("hermes3d-office-bridge: publish skipped: %s", exc)
@@ -205,4 +281,5 @@ def register(ctx: Any) -> None:
     # before a background send completes. Give the queue a bounded chance to
     # drain so those turns reach the office too, not just long-lived backends.
     atexit.register(_publisher.flush)
+    ctx.register_hook("pre_llm_call", _handle_pre_llm_call)
     ctx.register_hook("post_llm_call", _handle_post_llm_call)
