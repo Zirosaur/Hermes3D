@@ -236,15 +236,16 @@ const toDisplayName = (name) =>
  * The `profile` field is what routes sessions back; the default profile carries
  * an empty string because omitting `profile` means "launch profile" upstream.
  *
- * Launch-alias de-duplication (data-driven, no role/combo names baked in): the
- * profile flagged `is_default` is Hermes's launch profile, not a desk of its
- * own. When another profile already resolves to the same live model/provider
- * (the operator's default simply aliases that role profile — e.g. `default`
- * and `architect` both on combo `architect`), the default row is folded into
- * that profile: it becomes the default agent, keeps its own id for session-key
- * routing, and the launch profile's published turns are re-attributed to it.
- * With no such duplicate the behaviour is unchanged: `default` stays its own
- * agent, as upstream-only installs expect.
+ * Launch-alias de-duplication: the profile flagged `is_default` is Hermes's
+ * launch profile. It is folded into another profile's desk ONLY when the
+ * backend explicitly marks that profile as an alias of the launch profile
+ * (`alias_of`/`aliasOf`/`aliases` naming it). A shared model/provider is
+ * not identity — profiles keep separate session/cron stores — so model
+ * equality alone never folds. When folded, the target becomes the default
+ * agent, keeps its own id for session-key routing, and the launch
+ * profile's published turns are re-attributed to it. Upstream's profile
+ * payload carries no such marker today, so on current backends every
+ * profile (including `default`) keeps its own desk.
  */
 const toHermes3dAgents = (profiles) => {
   if (!Array.isArray(profiles)) return [];
@@ -274,13 +275,24 @@ const toHermes3dAgents = (profiles) => {
       };
     });
   const launch = agents.find((a) => a.isDefault);
-  if (!launch || !launch.model) return agents;
-  const aliasTarget = agents.find(
-    (a) =>
-      !a.isDefault &&
-      a.model === launch.model &&
-      (!launch.provider || !a.provider || a.provider === launch.provider),
+  if (!launch) return agents;
+  // Only fold on an explicit backend alias marker (`alias_of` naming the
+  // launch profile). Sharing a model/provider is not identity: distinct
+  // profiles keep distinct session/cron stores, and folding on model match
+  // alone silently reroutes roster-backed reads away from the launch store.
+  const rawByName = new Map(
+    profiles
+      .filter((p) => p && typeof p === "object" && asString(p.name))
+      .map((p) => [asString(p.name), p]),
   );
+  const aliasTarget = agents.find((a) => {
+    if (a.isDefault) return false;
+    const raw = rawByName.get(a.id);
+    const marker =
+      asString(raw?.alias_of) || asString(raw?.aliasOf) || asString(raw?.aliases);
+    if (!marker) return false;
+    return marker === launch.id || marker === "default";
+  });
   if (!aliasTarget) return agents;
   aliasTarget.isDefault = true;
   aliasTarget.aliasProfile = launch.id;
@@ -882,6 +894,26 @@ function createHermesAgentUpstream(options) {
   const profileForAgent = (agentId) => {
     const agent = agentRoster.find((a) => a.id === agentId);
     return agent ? asString(agent.profile) : "";
+  };
+
+  /**
+   * Upstream profile hint for a cron mutation. Job ids are only unique
+   * within a profile store, so run/remove must carry the owning profile
+   * (explicit `profile`, else resolved from `agentId`, else the launch
+   * profile's own name "default" when the owner is the launch desk).
+   * Returns "" only when no owner can be determined.
+   */
+  const cronOwnerProfileFor = (params) => {
+    const explicit = asString(params?.profile);
+    if (explicit) return explicit;
+    const agentId = asString(params?.agentId);
+    if (agentId) {
+      const agent =
+        agentRoster.find((a) => a.id === agentId) ??
+        agentRoster.find((a) => a.aliasProfile === agentId);
+      if (agent) return asString(agent.profile) || "default";
+    }
+    return "";
   };
 
   /** Main session of whichever agent is default; the roster is known only at runtime. */
@@ -1989,8 +2021,11 @@ function createHermesAgentUpstream(options) {
         if (!jobId) {
           return resErr(id, "hermes_agent.cron_remove_failed", "Cron job id is required.");
         }
+        await ensureRoster();
+        const ownerProfile = cronOwnerProfileFor(p);
+        const query = ownerProfile ? `?profile=${encodeURIComponent(ownerProfile)}` : "";
         try {
-          await api("DELETE", `/api/cron/jobs/${encodeURIComponent(jobId)}`);
+          await api("DELETE", `/api/cron/jobs/${encodeURIComponent(jobId)}${query}`);
           return resOk(id, { ok: true, removed: true });
         } catch (err) {
           if (err?.statusCode === 404) {
@@ -2005,8 +2040,11 @@ function createHermesAgentUpstream(options) {
         if (!jobId) {
           return resErr(id, "hermes_agent.cron_run_failed", "Cron job id is required.");
         }
+        await ensureRoster();
+        const ownerProfile = cronOwnerProfileFor(p);
+        const query = ownerProfile ? `?profile=${encodeURIComponent(ownerProfile)}` : "";
         try {
-          await api("POST", `/api/cron/jobs/${encodeURIComponent(jobId)}/trigger`);
+          await api("POST", `/api/cron/jobs/${encodeURIComponent(jobId)}/trigger${query}`);
           return resOk(id, { ok: true, ran: true });
         } catch (err) {
           if (err?.statusCode === 404) {

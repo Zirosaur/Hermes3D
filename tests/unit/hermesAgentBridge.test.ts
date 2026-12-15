@@ -280,39 +280,41 @@ describe("profiles as agents", () => {
     },
   ];
 
-  it("gives every profile its own agent", async () => {
+  it("keeps every profile as its own agent unless the backend marks an alias", async () => {
     const { toHermes3dAgents } = await import("../../server/hermes-agent/bridge");
     const agents = toHermes3dAgents(backendProfiles);
-    // The is_default launch profile shares allan's live model (haiku), so it
-    // aliases allan's desk instead of rendering as a duplicate "Default" desk.
-    expect(agents.map((a) => a.id)).toEqual(["allan", "andrew"]);
-    expect(agents.map((a) => a.name)).toEqual(["Allan", "Andrew"]);
+    // Same live model is not identity: the launch profile and allan have
+    // separate state stores, so sharing a model must not fold desks.
+    expect(agents.map((a) => a.id)).toEqual(["default", "allan", "andrew"]);
+    expect(agents.map((a) => a.name)).toEqual(["Default", "Allan", "Andrew"]);
+    expect(agents.find((a) => a.id === "allan")?.aliasProfile).toBe("");
   });
 
-  it("routes non-default agents by profile and leaves the default unnamed", async () => {
-    const { toHermes3dAgents } = await import("../../server/hermes-agent/bridge");
-    const profilesWithoutAlias = backendProfiles.map((row) =>
-      row.name === "allan" ? { ...row, model: "some-other-model" } : row,
-    );
-    const [def, allan] = toHermes3dAgents(profilesWithoutAlias);
-    // An empty profile means "launch profile" upstream; naming it is wrong.
-    expect(def.profile).toBe("");
-    expect(allan.profile).toBe("allan");
-  });
-
-  it("folds the launch profile into the same-model role profile as the default", async () => {
+  it("folds the launch profile only on an explicit alias marker", async () => {
     const { toHermes3dAgents, resolveDefaultAgentId } = await import("../../server/hermes-agent/bridge");
-    const agents = toHermes3dAgents(backendProfiles);
+    const aliased = backendProfiles.map((row) =>
+      row.name === "allan" ? { ...row, alias_of: "default" } : row,
+    );
+    const agents = toHermes3dAgents(aliased);
     const alias = agents.find((a) => a.id === "allan");
+    expect(agents.map((a) => a.id)).toEqual(["allan", "andrew"]);
     expect(alias?.isDefault).toBe(true);
     expect(alias?.aliasProfile).toBe("default");
     expect(resolveDefaultAgentId(agents)).toBe("allan");
   });
 
+  it("routes non-default agents by profile and leaves the default unnamed", async () => {
+    const { toHermes3dAgents } = await import("../../server/hermes-agent/bridge");
+    const [def, allan] = toHermes3dAgents(backendProfiles);
+    // An empty profile means "launch profile" upstream; naming it is wrong.
+    expect(def.profile).toBe("");
+    expect(allan.profile).toBe("allan");
+  });
+
   it("uses the description after the dash as the role", async () => {
     const { toHermes3dAgents } = await import("../../server/hermes-agent/bridge");
-    const allan = toHermes3dAgents(backendProfiles)[0];
-    expect(allan.role.startsWith("technical planner")).toBe(true);
+    const allan = toHermes3dAgents(backendProfiles).find((a) => a.id === "allan");
+    expect(allan?.role.startsWith("technical planner")).toBe(true);
   });
 
   it("picks the flagged profile as the default agent", async () => {

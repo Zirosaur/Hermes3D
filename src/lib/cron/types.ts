@@ -193,21 +193,28 @@ export const listCronJobs = async (
   });
 };
 
-export const runCronJobNow = async (client: GatewayClient, jobId: string): Promise<CronRunResult> => {
+export const runCronJobNow = async (
+  client: GatewayClient,
+  jobId: string,
+  agentId?: string
+): Promise<CronRunResult> => {
   const id = resolveJobId(jobId);
   return client.call<CronRunResult>("cron.run", {
     id,
     mode: "force",
+    ...(agentId?.trim() ? { agentId: agentId.trim() } : {}),
   });
 };
 
 export const removeCronJob = async (
   client: GatewayClient,
-  jobId: string
+  jobId: string,
+  agentId?: string
 ): Promise<CronRemoveResult> => {
   const id = resolveJobId(jobId);
   return client.call<CronRemoveResult>("cron.remove", {
     id,
+    ...(agentId?.trim() ? { agentId: agentId.trim() } : {}),
   });
 };
 
@@ -275,7 +282,7 @@ export const removeCronJobsForAgentWithBackup = async (
   for (const job of jobs) {
     let removeResult: CronRemoveResult;
     try {
-      removeResult = await removeCronJob(client, job.id);
+      removeResult = await removeCronJob(client, job.id, id);
     } catch (err) {
       await restoreRemovedJobsBestEffort(client, removedJobs);
       throw err;

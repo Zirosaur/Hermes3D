@@ -125,7 +125,10 @@ const probeWebSocket = async (url, { token = "", timeoutMs = 3500 } = {}) => {
   } else {
     parsed.pathname = parsed.pathname.replace(/\/+$/, "");
   }
-  if (token && !parsed.searchParams.has("token")) {
+  // A configured token always wins over a token embedded in the saved URL,
+  // matching buildJsonRpcUrl (searchParams.set): probing with a stale URL
+  // token would report health for a connection the app never makes.
+  if (token) {
     parsed.searchParams.set("token", token);
   }
   const probeUrl = parsed.toString();
