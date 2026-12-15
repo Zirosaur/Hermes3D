@@ -1080,6 +1080,40 @@ describe("REST-backed methods via restOverride seam", () => {
     ]);
   });
 
+  it("usage window honors the selected inclusive date range", async () => {
+    const { usageWindowFromRange, filterAnalyticsByWindow } = await import(
+      "../../server/hermes-agent/bridge"
+    );
+    // Inclusive span: Dec 1..Dec 7 is 7 days, not 6.
+    const window = usageWindowFromRange({
+      startDate: "2026-12-01",
+      endDate: "2026-12-07",
+    });
+    expect(window.startDate).toBe("2026-12-01");
+    expect(window.endDate).toBe("2026-12-07");
+    expect(window.spanDays).toBe(7);
+    expect(window.fetchDays).toBeGreaterThanOrEqual(7);
+
+    const analytics = {
+      daily: [
+        { day: "2026-11-30", input_tokens: 5, output_tokens: 1, estimated_cost: 0.1, actual_cost: 0 },
+        { day: "2026-12-01", input_tokens: 100, output_tokens: 10, estimated_cost: 0.5, actual_cost: 0 },
+        { day: "2026-12-07", input_tokens: 7, output_tokens: 2, estimated_cost: 0.25, actual_cost: 0 },
+        { day: "2026-12-08", input_tokens: 9, output_tokens: 1, estimated_cost: 0.1, actual_cost: 0 },
+      ],
+      by_model: [],
+      totals: { total_input: 999, total_output: 999, total_estimated_cost: 99, total_actual_cost: 99 },
+    };
+    const clipped = filterAnalyticsByWindow(analytics, window);
+    expect(clipped.daily.map((r: { day: string }) => r.day)).toEqual([
+      "2026-12-01",
+      "2026-12-07",
+    ]);
+    // Totals are recomputed from the clipped window, not the rolling fetch.
+    expect(clipped.totals.total_input).toBe(107);
+    expect(clipped.totals.total_estimated_cost).toBeCloseTo(0.75);
+  });
+
   it("approval resolve is pinned to the requesting session", async () => {
     const respondCalls: Frame[] = [];
     // The fake harness emits every event with session_id "s1", so the created

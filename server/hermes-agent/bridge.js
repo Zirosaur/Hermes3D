@@ -336,15 +336,70 @@ const asNumber = (value) => {
 const configHashOf = (config) =>
   createHash("sha256").update(JSON.stringify(config ?? {})).digest("hex");
 
-/** Analytics window in days from the UI's start/end range (default 30). */
-const usageDaysFromRange = (params) => {
-  const start = Date.parse(asString(params?.startDate));
-  const end = Date.parse(asString(params?.endDate));
-  if (Number.isFinite(start) && Number.isFinite(end) && end > start) {
-    return Math.min(366, Math.max(1, Math.ceil((end - start) / 86_400_000)));
+/**
+ * Resolve the UI's selected range to an inclusive UTC date window plus the
+ * number of days to ask upstream for. Upstream analytics only accepts a
+ * rolling `days` window ending now, so an arbitrary historical range is
+ * fetched with days covering from its end date back to its start, and the
+ * merged rows are then clipped to [startDate, endDate] by the callers.
+ * Both bounds are inclusive whole days: 2026-12-01..2026-12-07 is 7 days.
+ */
+const usageWindowFromRange = (params) => {
+  const startDate = asString(params?.startDate);
+  const endDate = asString(params?.endDate);
+  const startMs = Date.parse(startDate);
+  const endMs = Date.parse(endDate);
+  if (Number.isFinite(startMs) && Number.isFinite(endMs)) {
+    const startDay = Math.floor(startMs / 86_400_000);
+    const endDay = Math.floor(endMs / 86_400_000);
+    if (endDay >= startDay) {
+      const spanDays = endDay - startDay + 1;
+      const todayDay = Math.floor(Date.now() / 86_400_000);
+      const daysNeeded = Math.max(1, todayDay - startDay + 1);
+      return {
+        startDate: new Date(startDay * 86_400_000).toISOString().slice(0, 10),
+        endDate: new Date(endDay * 86_400_000).toISOString().slice(0, 10),
+        spanDays: Math.min(366, spanDays),
+        fetchDays: Math.min(366, daysNeeded),
+      };
+    }
   }
   const days = asNumber(params?.days);
-  return days > 0 ? Math.min(366, Math.floor(days)) : 30;
+  const fetchDays = days > 0 ? Math.min(366, Math.floor(days)) : 30;
+  return { startDate: "", endDate: "", spanDays: fetchDays, fetchDays };
+};
+
+/** Analytics window in days from the UI's start/end range (default 30). */
+const usageDaysFromRange = (params) => usageWindowFromRange(params).fetchDays;
+
+/** Keep only rows whose `day`/`date` falls inside the inclusive window. */
+const filterAnalyticsByWindow = (analytics, window) => {
+  if (!window?.startDate || !window?.endDate) return analytics;
+  const report = asRecord(analytics) ?? {};
+  const daily = (Array.isArray(report.daily) ? report.daily : []).filter((row) => {
+    const r = asRecord(row);
+    const day = r ? asString(r.day) || asString(r.date) : "";
+    return day >= window.startDate && day <= window.endDate;
+  });
+  // Totals and by_model aggregates have no per-day breakdown upstream, so
+  // recompute totals from the clipped daily rows instead of forwarding the
+  // rolling-window totals for a different period.
+  const totals = {
+    total_input: 0,
+    total_output: 0,
+    total_cache_read: 0,
+    total_actual_cost: 0,
+    total_estimated_cost: 0,
+  };
+  for (const row of daily) {
+    const r = asRecord(row) ?? {};
+    totals.total_input += asNumber(r.input_tokens);
+    totals.total_output += asNumber(r.output_tokens);
+    totals.total_cache_read += asNumber(r.cache_read_tokens);
+    totals.total_actual_cost += asNumber(r.actual_cost);
+    totals.total_estimated_cost += asNumber(r.estimated_cost);
+  }
+  return { ...report, daily, totals };
 };
 
 /** Parse the JSON document the UI sends as `raw`; {} for anything else. */
@@ -1135,10 +1190,13 @@ function createHermesAgentUpstream(options) {
       profilesUrl.protocol = scheme;
       const isHttp = scheme === "http:";
       const payload = await new Promise((resolve, reject) => {
+        // Preserve the gateway host unless the JSON-RPC client already
+        // negotiated the loopback-Host fallback for this backend; a
+        // host-routed proxy must see its own name, not "localhost".
         const headers = {
-          Host: "localhost",
           Connection: "close",
           Accept: "application/json",
+          ...(client?.usedLoopbackHost ? { Host: "localhost" } : {}),
         };
         if (typeof token === "string" && token.trim()) {
           headers.Authorization = `Bearer ${token.trim()}`;
@@ -2257,8 +2315,9 @@ function createHermesAgentUpstream(options) {
       case "sessions.usage": {
         await ensureRoster();
         try {
-          const days = usageDaysFromRange(p);
-          const analytics = await fetchUsageAnalyticsAll(days);
+          const window = usageWindowFromRange(p);
+          const merged = await fetchUsageAnalyticsAll(window.fetchDays);
+          const analytics = filterAnalyticsByWindow(merged, window);
           const { sessions, totals } = usageRowsFromAnalytics(analytics, agentRoster);
           return resOk(id, { sessions, totals });
         } catch (err) {
@@ -2269,8 +2328,9 @@ function createHermesAgentUpstream(options) {
       case "usage.cost": {
         await ensureRoster();
         try {
-          const days = usageDaysFromRange(p);
-          const analytics = await fetchUsageAnalyticsAll(days);
+          const window = usageWindowFromRange(p);
+          const merged = await fetchUsageAnalyticsAll(window.fetchDays);
+          const analytics = filterAnalyticsByWindow(merged, window);
           const { daily } = usageRowsFromAnalytics(analytics, agentRoster);
           return resOk(id, { daily });
         } catch (err) {
@@ -2369,6 +2429,8 @@ module.exports = {
   toHermes3dSkillEntry,
   usageRowsFromAnalytics,
   mergeUsageAnalyticsByProfile,
+  usageWindowFromRange,
+  filterAnalyticsByWindow,
   usageDaysFromRange,
   configHashOf,
   parseRawJson,
