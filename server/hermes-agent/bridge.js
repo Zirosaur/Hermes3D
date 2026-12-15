@@ -180,6 +180,34 @@ const buildProfilesRestUrl = (baseUrl) => {
   return parsed.toString();
 };
 
+/**
+ * Whether a roster/config REST URL may use plain HTTP: only loopback hosts.
+ * The JSON-RPC client already accepts ws:// for local backends, and the
+ * roster loader rejecting http there silently hid every profile behind the
+ * single-agent fallback. Loopback-only keeps the session token off the wire
+ * on any real network.
+ */
+const isLoopbackHostname = (hostname) => {
+  const host = asString(hostname).toLowerCase();
+  return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+};
+
+/**
+ * Decide the REST scheme for a gateway URL: https for wss/https, http only
+ * for loopback ws/http. Throws for anything else.
+ */
+const restSchemeForGatewayUrl = (baseUrl) => {
+  const parsed = new URL(String(baseUrl ?? ""));
+  const isSecure = parsed.protocol === "wss:" || parsed.protocol === "https:";
+  if (isSecure) return "https:";
+  if ((parsed.protocol === "ws:" || parsed.protocol === "http:") && isLoopbackHostname(parsed.hostname)) {
+    return "http:";
+  }
+  throw new Error(
+    `Unsupported REST scheme ${parsed.protocol} for host ${parsed.hostname}; use wss:// or a loopback ws:// URL.`,
+  );
+};
+
 /** Used when the REST profile registry is unavailable or fails. */
 const fallbackAgent = () => ({
   id: AGENT_ID,
@@ -188,6 +216,10 @@ const fallbackAgent = () => ({
   identity: { name: AGENT_NAME, emoji: "🤖" },
   role: "",
   profile: "",
+  aliasProfile: "",
+  isDefault: false,
+  model: "",
+  provider: "",
 });
 
 /** Title-case a profile directory name for display ("allan" -> "Allan"). */
@@ -399,6 +431,85 @@ const toHermes3dCronJobsFromRest = (jobs, agentId = AGENT_ID) => {
   return toHermes3dCronJobs(normalized, agentId);
 };
 
+/**
+ * Per-agent cron lists -> one flat list with ownership preserved. The
+ * aggregate `profile=all` endpoint merges every profile's jobs without
+ * saying who owns them, so cron.list fetches per profile instead and
+ * tags each row with its owning agent here.
+ */
+const mergeCronJobsByAgent = (listsByAgentId) => {
+  if (!isRecord(listsByAgentId)) return [];
+  const out = [];
+  for (const [agentId, jobs] of Object.entries(listsByAgentId)) {
+    if (!Array.isArray(jobs)) continue;
+    out.push(...toHermes3dCronJobsFromRest(jobs, agentId));
+  }
+  return out;
+};
+
+/**
+ * Merge per-profile usage analytics reports into one fleet report.
+ *
+ * `/api/analytics/usage` reads exactly one profile's session store (the
+ * profile named by ?profile=, else the launch profile's), so a fleet-wide
+ * total needs one call per roster profile. Daily rows are summed per
+ * calendar day and each profile's by_model rows are tagged with the
+ * owning Hermes3D agent before `usageRowsFromAnalytics` maps them.
+ * Reports are { analytics, profile } pairs; the profile named "" is the
+ * launch profile.
+ */
+const mergeUsageAnalyticsByProfile = (reports) => {
+  const list = Array.isArray(reports) ? reports : [];
+  const dailyByDate = new Map();
+  const byModel = [];
+  const totals = {
+    total_input: 0,
+    total_output: 0,
+    total_cache_read: 0,
+    total_actual_cost: 0,
+    total_estimated_cost: 0,
+  };
+  const add = (target, key, value) => {
+    target[key] = (asNumber(target[key]) || 0) + asNumber(value);
+  };
+  for (const entry of list) {
+    const report = asRecord(entry?.analytics) ?? {};
+    const profile = asString(entry?.profile);
+    for (const row of Array.isArray(report.daily) ? report.daily : []) {
+      const r = asRecord(row);
+      if (!r) continue;
+      const date = asString(r.day) || asString(r.date);
+      if (!date) continue;
+      const acc = dailyByDate.get(date) ?? { day: date };
+      add(acc, "input_tokens", r.input_tokens);
+      add(acc, "output_tokens", r.output_tokens);
+      add(acc, "cache_read_tokens", r.cache_read_tokens);
+      add(acc, "reasoning_tokens", r.reasoning_tokens);
+      add(acc, "estimated_cost", r.estimated_cost);
+      add(acc, "actual_cost", r.actual_cost);
+      add(acc, "sessions", r.sessions);
+      add(acc, "api_calls", r.api_calls);
+      dailyByDate.set(date, acc);
+    }
+    for (const row of Array.isArray(report.by_model) ? report.by_model : []) {
+      const r = asRecord(row);
+      if (!r) continue;
+      byModel.push({ ...r, profile: asString(r.profile) || profile });
+    }
+    const t = asRecord(report.totals) ?? {};
+    add(totals, "total_input", t.total_input);
+    add(totals, "total_output", t.total_output);
+    add(totals, "total_cache_read", t.total_cache_read);
+    add(totals, "total_actual_cost", t.total_actual_cost);
+    add(totals, "total_estimated_cost", t.total_estimated_cost);
+  }
+  return {
+    daily: [...dailyByDate.values()].sort((a, b) => a.day.localeCompare(b.day)),
+    by_model: byModel,
+    totals,
+  };
+};
+
 /** One hermes-agent skill row -> Hermes3D `SkillStatusEntry` with safe defaults. */
 const toHermes3dSkillEntry = (skill) => {
   const row = asRecord(skill);
@@ -444,7 +555,16 @@ const usageRowsFromAnalytics = (analytics, agents = []) => {
   const totals = asRecord(report.totals) ?? {};
   const agentIdFor = (profile) => {
     const hit = agents.find((a) => a.id === profile || asString(a.profile) === profile);
-    return hit ? hit.id : profile || "";
+    if (hit) return hit.id;
+    // Launch-profile rows (profile "") belong to the alias desk that folded
+    // the launch profile in, else to the default agent.
+    if (!profile) {
+      const alias = agents.find((a) => asString(a.aliasProfile));
+      if (alias) return alias.id;
+      const dflt = agents.find((a) => a.isDefault);
+      if (dflt) return dflt.id;
+    }
+    return profile || "";
   };
   const sumDaily = (pick) => daily.reduce((sum, row) => sum + asNumber(pick(asRecord(row) ?? {})), 0);
 
@@ -633,6 +753,7 @@ function createHermesAgentUpstream(options) {
   const ANALYTICS_TIMEOUT_MS = 60_000;
   const ANALYTICS_CACHE_TTL_MS = 30_000;
   const analyticsCache = new Map();
+  const analyticsAllCache = new Map();
   const api = (method, path, body, timeoutMs) => {
     const call = { method, path, body };
     if (typeof restOverride === "function") return restOverride(call);
@@ -658,6 +779,50 @@ function createHermesAgentUpstream(options) {
         throw err;
       });
     analyticsCache.set(key, { at: Date.now(), promise });
+    return promise;
+  };
+  const fetchUsageAnalyticsAll = async (days) => {
+    const key = String(days);
+    const hit = analyticsAllCache.get(key);
+    if (hit && Date.now() - hit.at < ANALYTICS_CACHE_TTL_MS) return hit.promise;
+    const run = (async () => {
+      // One analytics call per roster profile (launch profile first, unnamed),
+      // merged fleet-wide. Alias-folded desks share the launch profile with
+      // their alias target, so de-duplicate by profile string: the launch
+      // store is read once and attributed to the alias desk by the mapper.
+      await ensureRoster();
+      const seen = new Set();
+      const profiles = [];
+      for (const agent of agentRoster) {
+        const profile = asString(agent.profile);
+        if (seen.has(profile)) continue;
+        seen.add(profile);
+        profiles.push(profile);
+      }
+      if (profiles.length === 0) profiles.push("");
+      const reports = await Promise.all(
+        profiles.map(async (profile) => ({
+          profile,
+          analytics: await api(
+            "GET",
+            `/api/analytics/usage?days=${days}${profile ? `&profile=${encodeURIComponent(profile)}` : ""}`,
+            undefined,
+            ANALYTICS_TIMEOUT_MS,
+          ),
+        })),
+      );
+      return mergeUsageAnalyticsByProfile(reports);
+    })();
+    const promise = run
+      .then((merged) => {
+        analyticsAllCache.set(key, { at: Date.now(), promise: Promise.resolve(merged) });
+        return merged;
+      })
+      .catch((err) => {
+        analyticsAllCache.delete(key);
+        throw err;
+      });
+    analyticsAllCache.set(key, { at: Date.now(), promise });
     return promise;
   };
   /** runId -> { sessionKey, runtimeId, buffer, aborted } */
@@ -932,9 +1097,11 @@ function createHermesAgentUpstream(options) {
     }
     try {
       const profilesUrl = new URL(buildProfilesRestUrl(url));
-      if (profilesUrl.protocol !== "https:") {
-        throw new Error(`Unsupported profiles URL protocol: ${profilesUrl.protocol}`);
-      }
+      // HTTPS everywhere; plain HTTP only for a loopback gateway (a direct
+      // ws://127.0.0.1 backend), where the token never leaves the machine.
+      const scheme = restSchemeForGatewayUrl(url);
+      profilesUrl.protocol = scheme;
+      const isHttp = scheme === "http:";
       const payload = await new Promise((resolve, reject) => {
         const headers = {
           Host: "localhost",
@@ -944,11 +1111,12 @@ function createHermesAgentUpstream(options) {
         if (typeof token === "string" && token.trim()) {
           headers.Authorization = `Bearer ${token.trim()}`;
         }
-        const request = require("node:https").request({
+        const transport = isHttp ? require("node:http") : require("node:https");
+        const request = transport.request({
           protocol: profilesUrl.protocol,
           hostname: profilesUrl.hostname,
-          servername: profilesUrl.hostname,
-          port: profilesUrl.port || 443,
+          ...(isHttp ? {} : { servername: profilesUrl.hostname }),
+          port: profilesUrl.port ? Number(profilesUrl.port) : isHttp ? 80 : 443,
           path: `${profilesUrl.pathname}${profilesUrl.search}`,
           method: "GET",
           headers,
@@ -1034,6 +1202,23 @@ function createHermesAgentUpstream(options) {
     });
   };
 
+  const handlePublishedTurnEnd = (turn) => {
+    const agent = agentForPublishedProfile(turn.profile);
+    if (!agent) {
+      log(`[office-speech] no agent for profile "${turn.profile}"; turn-end ignored`);
+      return;
+    }
+    // Terminal frame for an empty/failed external turn: the desk was marked
+    // running on turn-start and nothing else will mark it idle.
+    emitEvent("office.turn.end", {
+      agentId: agent.id,
+      name: agent.name,
+      text: turn.text,
+      atMs: turn.atMs,
+      sessionId: turn.sessionId,
+    });
+  };
+
   const startOfficeSpeech = () => {
     if (officeSpeech) return;
     officeSpeech = createOfficeSpeechSubscriber({
@@ -1041,6 +1226,7 @@ function createHermesAgentUpstream(options) {
       token,
       onTurn: handlePublishedTurn,
       onTurnStart: handlePublishedTurnStart,
+      onTurnEnd: handlePublishedTurnEnd,
       log,
     });
   };
@@ -1100,7 +1286,7 @@ function createHermesAgentUpstream(options) {
           "sessions.usage",
           "usage.cost",
         ],
-        events: ["chat", "agent", "presence", "heartbeat", "cron", "office.speech", "office.turn.start"],
+        events: ["chat", "agent", "presence", "heartbeat", "cron", "office.speech", "office.turn.start", "office.turn.end"],
       },
       snapshot: {
         health: { agents, defaultAgentId },
@@ -1691,7 +1877,16 @@ function createHermesAgentUpstream(options) {
           );
         }
         await ensureRoster();
-        const profile = asString(p.profile);
+        // Resolve the target profile from the selected agent when the caller
+        // did not name one: the Skills UI toggles for the agent on screen,
+        // and omitting profile would silently toggle the launch profile.
+        const requestedAgentId = asString(p.agentId);
+        const targetAgent = requestedAgentId
+          ? (agentRoster.find((a) => a.id === requestedAgentId) ??
+            agentRoster.find((a) => a.aliasProfile === requestedAgentId))
+          : null;
+        const profile =
+          asString(p.profile) || (targetAgent ? asString(targetAgent.profile) : "");
         try {
           await api("PUT", "/api/skills/toggle", {
             name: skillKey,
@@ -1713,10 +1908,41 @@ function createHermesAgentUpstream(options) {
       }
 
       case "cron.list": {
+        await ensureRoster();
         try {
-          const result = await api("GET", "/api/cron/jobs?profile=all");
-          const rows = Array.isArray(result) ? result : [];
-          return resOk(id, { jobs: toHermes3dCronJobsFromRest(rows, defaultAgentId) });
+          // Fetch per roster profile so every job keeps its owning agent;
+          // the aggregate profile=all view loses that ownership. The launch
+          // profile (roster profile "") is its own store upstream: when the
+          // launch desk was alias-folded into a role profile (architect),
+          // that role's own store is separate, so read the launch store
+          // explicitly and tag its jobs to the alias desk; otherwise tag
+          // them to the default agent.
+          const seen = new Set();
+          const listByAgent = {};
+          for (const agent of agentRoster) {
+            const profile = asString(agent.profile);
+            if (!profile || seen.has(profile)) continue;
+            seen.add(profile);
+            const rows = await api(
+              "GET",
+              `/api/cron/jobs?profile=${encodeURIComponent(profile)}`,
+            );
+            listByAgent[agent.id] = Array.isArray(rows) ? rows : [];
+          }
+          if (!seen.has("")) {
+            const launchOwner =
+              agentRoster.find((a) => asString(a.aliasProfile)) ??
+              agentRoster.find((a) => a.id === defaultAgentId) ??
+              agentRoster[0];
+            const rows = await api("GET", "/api/cron/jobs?profile=default");
+            if (launchOwner) {
+              listByAgent[launchOwner.id] = [
+                ...(listByAgent[launchOwner.id] ?? []),
+                ...(Array.isArray(rows) ? rows : []),
+              ];
+            }
+          }
+          return resOk(id, { jobs: mergeCronJobsByAgent(listByAgent) });
         } catch (err) {
           try {
             // Fallback for backends without the dashboard cron endpoints.
@@ -1994,7 +2220,7 @@ function createHermesAgentUpstream(options) {
         await ensureRoster();
         try {
           const days = usageDaysFromRange(p);
-          const analytics = await fetchUsageAnalytics(days);
+          const analytics = await fetchUsageAnalyticsAll(days);
           const { sessions, totals } = usageRowsFromAnalytics(analytics, agentRoster);
           return resOk(id, { sessions, totals });
         } catch (err) {
@@ -2006,7 +2232,7 @@ function createHermesAgentUpstream(options) {
         await ensureRoster();
         try {
           const days = usageDaysFromRange(p);
-          const analytics = await fetchUsageAnalytics(days);
+          const analytics = await fetchUsageAnalyticsAll(days);
           const { daily } = usageRowsFromAnalytics(analytics, agentRoster);
           return resOk(id, { daily });
         } catch (err) {
@@ -2097,16 +2323,20 @@ module.exports = {
   toHermes3dMessages,
   toHermes3dCronJobs,
   toHermes3dCronJobsFromRest,
+  mergeCronJobsByAgent,
   toHermes3dCronJob,
   toUpstreamCronCreate,
   fromHermes3dSchedule,
   toHermes3dSchedule,
   toHermes3dSkillEntry,
   usageRowsFromAnalytics,
+  mergeUsageAnalyticsByProfile,
   usageDaysFromRange,
   configHashOf,
   parseRawJson,
   deepMerge,
+  isLoopbackHostname,
+  restSchemeForGatewayUrl,
   AGENT_FILE_NAMES,
   toHermes3dAgents,
   resolveDefaultAgentId,

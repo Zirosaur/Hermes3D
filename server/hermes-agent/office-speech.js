@@ -26,6 +26,7 @@ const RECONNECT_BACKOFF_MS = [1_000, 2_000, 5_000, 15_000, 30_000];
 /** Frame shapes the plugin emits; anything else on the channel is ignored. */
 const FRAME_KIND = "agent.turn";
 const FRAME_TURN_START_KIND = "agent.turn.start";
+const FRAME_TURN_END_KIND = "agent.turn.end";
 
 /**
  * A turn older than this is dropped. Reconnecting can deliver a backlog, and
@@ -72,19 +73,29 @@ const parseTurnFrame = (raw, nowMs = Date.now()) => {
     return null;
   }
   if (!frame || typeof frame !== "object") return null;
-  if (frame.kind !== FRAME_KIND && frame.kind !== FRAME_TURN_START_KIND) return null;
+  if (
+    frame.kind !== FRAME_KIND &&
+    frame.kind !== FRAME_TURN_START_KIND &&
+    frame.kind !== FRAME_TURN_END_KIND
+  ) return null;
 
   const profile = typeof frame.profile === "string" ? frame.profile.trim() : "";
   const text = typeof frame.text === "string" ? frame.text.trim() : "";
   if (!profile) return null;
-  // A turn-start frame only marks the profile busy; an empty preview is valid.
+  // Start/end frames only toggle busy state; an empty preview is valid.
+  // A finished-turn frame with no text is malformed speech, not a turn-end.
   if (frame.kind === FRAME_KIND && !text) return null;
 
   const atMs = Number.isFinite(frame.atMs) ? Number(frame.atMs) : nowMs;
   if (nowMs - atMs > MAX_TURN_AGE_MS) return null;
 
   return {
-    kind: frame.kind === FRAME_TURN_START_KIND ? FRAME_TURN_START_KIND : FRAME_KIND,
+    kind:
+      frame.kind === FRAME_TURN_START_KIND
+        ? FRAME_TURN_START_KIND
+        : frame.kind === FRAME_TURN_END_KIND
+          ? FRAME_TURN_END_KIND
+          : FRAME_KIND,
     profile,
     text,
     sessionId: typeof frame.sessionId === "string" ? frame.sessionId : "",
@@ -97,7 +108,9 @@ const parseTurnFrame = (raw, nowMs = Date.now()) => {
  * Subscribe to published turns.
  *
  * `onTurn` is called with `{ kind, profile, text, sessionId, platform, atMs }`;
- * `onTurnStart` (when supplied) is called for `agent.turn.start` frames.
+ * `onTurnStart` (when supplied) is called for `agent.turn.start` frames;
+ * `onTurnEnd` (when supplied, else `onTurn`) is called for the terminal
+ * `agent.turn.end` frames the plugin sends for empty/failed turns.
  * Returns a handle with `close()`.
  */
 function createOfficeSpeechSubscriber(options) {
@@ -107,6 +120,7 @@ function createOfficeSpeechSubscriber(options) {
     channel = DEFAULT_CHANNEL,
     onTurn,
     onTurnStart,
+    onTurnEnd,
     hostHeader = "",
     loopbackHostFallback = true,
     log = () => {},
@@ -160,6 +174,8 @@ function createOfficeSpeechSubscriber(options) {
       try {
         if (turn.kind === FRAME_TURN_START_KIND) {
           onTurnStart?.(turn);
+        } else if (turn.kind === FRAME_TURN_END_KIND) {
+          (onTurnEnd ?? onTurn)?.(turn);
         } else {
           onTurn?.(turn);
         }
@@ -236,6 +252,7 @@ module.exports = {
   DEFAULT_CHANNEL,
   FRAME_KIND,
   FRAME_TURN_START_KIND,
+  FRAME_TURN_END_KIND,
   HERMES_AGENT_EVENTS_PATH,
   MAX_TURN_AGE_MS,
   buildEventsUrl,

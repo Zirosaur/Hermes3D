@@ -262,6 +262,12 @@ const MAX_HERMES_AGENT_OUTPUT_LINES = 12;
 const OFFICE_DANCE_MS = 60_000;
 const GATEWAY_LOADING_OVERLAY_DELAY_MS = 1_200;
 const GATEWAY_CONNECT_OVERLAY_DELAY_MS = 1_500;
+// External turns (office.turn.start) normally end with office.speech or
+// office.turn.end. If neither arrives (empty/failed turn, dropped frame),
+// expire the desk back to idle after this long instead of showing it
+// `running` forever. Checked on an interval while connected.
+const EXTERNAL_TURN_EXPIRY_MS = 3 * 60_000;
+const EXTERNAL_TURN_EXPIRY_CHECK_MS = 15_000;
 
 const getLatestUserRequestForAgent = (
   agent: AgentState,
@@ -1012,6 +1018,10 @@ export function OfficeScreen({
   const connectionEpochRef = useRef(0);
   const lastLoadAgentsStartedAtRef = useRef(0);
   const lastGatewayActivityAtRef = useRef(0);
+  // Externally-started turns (office.turn.start) with no terminal frame yet:
+  // agentId -> start timestamp. An expiry sweep below returns these to idle
+  // so a lost/empty speech frame cannot strand a desk at `running`.
+  const externalTurnStartedAtRef = useRef<Record<string, number>>({});
   const stateRef = useRef(state);
   const officeTriggerStateRef = useRef(officeTriggerState);
   const historyInFlightRef = useRef<Set<string>>(new Set());
@@ -2659,12 +2669,33 @@ export function OfficeScreen({
         const startAgentId = (event.payload as { agentId?: string } | null)?.agentId || "";
         const startAtMs = (event.payload as { atMs?: number } | null)?.atMs;
         if (startAgentId) {
+          // Track externally-started turns so a missing terminal frame can
+          // expire back to idle (see the expiry effect below) instead of
+          // leaving the desk `running` forever.
+          externalTurnStartedAtRef.current[startAgentId] =
+            typeof startAtMs === "number" ? startAtMs : Date.now();
           dispatch({
             type: "updateAgent",
             agentId: startAgentId,
             patch: {
               status: "running",
               lastActivityAt: typeof startAtMs === "number" ? startAtMs : Date.now(),
+            },
+          });
+        }
+        return;
+      }
+      if (event.event === "office.turn.end") {
+        const endAgentId = (event.payload as { agentId?: string } | null)?.agentId || "";
+        const endAtMs = (event.payload as { atMs?: number } | null)?.atMs;
+        if (endAgentId) {
+          delete externalTurnStartedAtRef.current[endAgentId];
+          dispatch({
+            type: "updateAgent",
+            agentId: endAgentId,
+            patch: {
+              status: "idle",
+              lastActivityAt: typeof endAtMs === "number" ? endAtMs : Date.now(),
             },
           });
         }
@@ -2681,6 +2712,7 @@ export function OfficeScreen({
           setFeedEvents((previous) => [speech, ...previous].slice(0, 6));
           const agentId = (event.payload as { agentId?: string } | null)?.agentId || speech.id;
           if (agentId) {
+            delete externalTurnStartedAtRef.current[agentId];
             dispatch({
               type: "updateAgent",
               agentId,
@@ -2722,6 +2754,35 @@ export function OfficeScreen({
     requestAgentHistoryRefresh,
     status,
   ]);
+
+  useEffect(() => {
+    if (status !== "connected" || !agentsLoaded) return;
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      const now = Date.now();
+      for (const [agentId, startedAt] of Object.entries(
+        externalTurnStartedAtRef.current,
+      )) {
+        if (now - startedAt < EXTERNAL_TURN_EXPIRY_MS) continue;
+        delete externalTurnStartedAtRef.current[agentId];
+        const agent = stateRef.current.agents.find(
+          (entry) => entry.agentId === agentId,
+        );
+        // Only expire desks still showing the external turn as running; a
+        // desk that started its own run meanwhile is not ours to idle.
+        if (agent?.status === "running" && !agent.runId) {
+          dispatch({
+            type: "updateAgent",
+            agentId,
+            patch: { status: "idle", lastActivityAt: now },
+          });
+        }
+      }
+    }, EXTERNAL_TURN_EXPIRY_CHECK_MS);
+    return () => {
+      window.clearInterval(intervalId);
+    };
+  }, [agentsLoaded, dispatch, status]);
 
   useEffect(() => {
     if (status !== "connected" || !agentsLoaded) return;

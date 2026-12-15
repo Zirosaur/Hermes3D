@@ -1022,6 +1022,7 @@ export function useAgentSettingsMutationController(params: UseAgentSettingsMutat
         run: async () => {
           await updateSkill(params.client, {
             skillKey: normalizedSkillKey,
+            agentId,
             enabled,
           });
           return {

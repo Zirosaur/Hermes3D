@@ -140,4 +140,19 @@ describe("createOfficeSpeechSubscriber loopback Host fallback", () => {
       await new Promise<void>((resolve) => wss.close(() => resolve()));
     }
   });
+
+  it("accepts an empty terminal turn-end frame and rejects empty speech", () => {
+    expect(
+      parseTurnFrame(frame({ kind: "agent.turn.end", text: "", profile: "coder" }), NOW),
+    ).toEqual({
+      kind: "agent.turn.end",
+      profile: "coder",
+      text: "",
+      sessionId: "20260820_104030_9942e6",
+      platform: "",
+      atMs: NOW,
+    });
+    // A finished-turn frame with no text is malformed speech, not a turn-end.
+    expect(parseTurnFrame(frame({ kind: "agent.turn", text: "   " }), NOW)).toBeNull();
+  });
 });

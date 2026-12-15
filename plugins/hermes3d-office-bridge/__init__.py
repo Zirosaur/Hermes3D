@@ -91,6 +91,31 @@ def build_turn_start_frame(
     )
 
 
+def build_turn_end_frame(
+    *,
+    profile: str,
+    text: str = "",
+    session_id: str = "",
+    platform: str = "",
+    at_ms: Optional[int] = None,
+) -> dict:
+    """Build the terminal frame for a finished turn.
+
+    Published even when the assistant text is empty (tool-only turn, error,
+    or a silently dropped response): office subscribers mark the profile
+    `running` on `agent.turn.start`, and without a terminal frame nothing
+    ever marks it idle again.
+    """
+    return build_turn_frame(
+        profile=profile,
+        text=text,
+        session_id=session_id,
+        platform=platform,
+        at_ms=at_ms,
+        kind="agent.turn.end",
+    )
+
+
 def build_publish_url(*, host: str, port: int, channel: str, token: str) -> str:
     """URL for the dashboard publisher endpoint.
 
@@ -199,15 +224,28 @@ def _handle_post_llm_call(**kwargs: Any) -> None:
         return
     try:
         text = str(kwargs.get("assistant_response") or "").strip()
-        if not text:
-            return
-        frame = build_turn_frame(
-            profile=_resolve_profile(),
-            text=text,
-            session_id=str(kwargs.get("session_id") or ""),
-            platform=str(kwargs.get("platform") or ""),
-        )
-        _publisher.publish(frame)
+        profile = _resolve_profile()
+        session_id = str(kwargs.get("session_id") or "")
+        platform = str(kwargs.get("platform") or "")
+        if text:
+            _publisher.publish(
+                build_turn_frame(
+                    profile=profile,
+                    text=text,
+                    session_id=session_id,
+                    platform=platform,
+                )
+            )
+        else:
+            # Terminal frame so subscribers waiting on a turn-start can
+            # return the desk to idle instead of leaving it `running`.
+            _publisher.publish(
+                build_turn_end_frame(
+                    profile=profile,
+                    session_id=session_id,
+                    platform=platform,
+                )
+            )
     except Exception as exc:
         # An office that cannot draw is never a reason to disturb a turn.
         _log.debug("hermes3d-office-bridge: publish skipped: %s", exc)

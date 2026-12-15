@@ -755,6 +755,7 @@ describe("useAgentSettingsMutationController", () => {
 
     expect(mockedUpdateSkill).toHaveBeenCalledWith(expect.anything(), {
       skillKey: "browser",
+      agentId: "agent-1",
       enabled: false,
     });
     expect(ctx.enqueueConfigMutation).toHaveBeenCalledWith(

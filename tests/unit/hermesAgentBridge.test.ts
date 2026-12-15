@@ -986,4 +986,154 @@ describe("REST-backed methods via restOverride seam", () => {
     // Analytics has no per-session message counts: they stay honestly zero.
     expect(sessions[0].usage.messageCounts.total).toBe(0);
   });
+
+  it("loopback HTTP is allowed for the roster; remote HTTP is not", async () => {
+    const { isLoopbackHostname, restSchemeForGatewayUrl } = await import(
+      "../../server/hermes-agent/bridge"
+    );
+    expect(isLoopbackHostname("localhost")).toBe(true);
+    expect(isLoopbackHostname("127.0.0.1")).toBe(true);
+    expect(isLoopbackHostname("::1")).toBe(true);
+    expect(isLoopbackHostname("ziro-nas.example.ts.net")).toBe(false);
+    expect(restSchemeForGatewayUrl("ws://127.0.0.1:9120/api/ws")).toBe("http:");
+    expect(restSchemeForGatewayUrl("wss://nas.example:10000/api/ws")).toBe("https:");
+    expect(() => restSchemeForGatewayUrl("ws://nas.example:10000/api/ws")).toThrow(
+      /loopback/,
+    );
+  });
+
+  it("skills.update resolves the selected agent to its profile", async () => {
+    const calls: Frame[] = [];
+    const agent = await startFakeHermesAgent({});
+    const bridge = await openBridge(agent.url, "", roster, async (call: RestCall) => {
+      calls.push(call as Frame);
+      return { ok: true };
+    });
+
+    bridge.send({ type: "req", id: "c1", method: "connect", params: {} });
+    await bridge.waitFor((f) => f.type === "res" && f.id === "c1", "hello-ok");
+
+    bridge.send({
+      type: "req",
+      id: "u1",
+      method: "skills.update",
+      params: { skillKey: "task-manager", agentId: "coder", enabled: false },
+    });
+    const res = await bridge.waitFor((f) => f.type === "res" && f.id === "u1", "skills.update");
+    expect(res.ok).toBe(true);
+    expect(calls).toEqual([
+      expect.objectContaining({
+        method: "PUT",
+        path: "/api/skills/toggle",
+        body: { name: "task-manager", enabled: false, profile: "coder" },
+      }),
+    ]);
+  });
+
+  it("cron.list preserves per-profile ownership", async () => {
+    const { mergeCronJobsByAgent } = await import("../../server/hermes-agent/bridge");
+    const job = (id: string, name: string) => ({
+      id,
+      name,
+      prompt: name,
+      schedule: "0 9 * * *",
+      enabled: true,
+      state: "scheduled",
+    });
+    const merged = mergeCronJobsByAgent({
+      architect: [job("a1", "Architect job")],
+      coder: [job("c1", "Coder job")],
+    });
+    expect(merged.map((j: { id: string; agentId: string }) => `${j.id}@${j.agentId}`)).toEqual([
+      "a1@architect",
+      "c1@coder",
+    ]);
+  });
+
+  it("usage merges every profile and attributes launch rows to the alias desk", async () => {
+    const { mergeUsageAnalyticsByProfile, usageRowsFromAnalytics } = await import(
+      "../../server/hermes-agent/bridge"
+    );
+    const reportFor = (input: number, cost: number) => ({
+      daily: [{ day: "2026-12-14", input_tokens: input, output_tokens: 10, estimated_cost: cost, actual_cost: 0 }],
+      by_model: [{ model: "m", billing_provider: "p", input_tokens: input, output_tokens: 10, estimated_cost: cost, actual_cost: 0 }],
+      totals: { total_input: input, total_output: 10, total_estimated_cost: cost, total_actual_cost: 0 },
+    });
+    const merged = mergeUsageAnalyticsByProfile([
+      { profile: "", analytics: reportFor(100, 0.5) },
+      { profile: "coder", analytics: reportFor(7, 0.25) },
+    ]);
+    expect(merged.daily).toHaveLength(1);
+    expect(merged.daily[0].input_tokens).toBe(107);
+    expect(merged.totals.total_input).toBe(107);
+    expect(merged.by_model.map((r: { profile: string }) => r.profile)).toEqual(["", "coder"]);
+
+    const { sessions } = usageRowsFromAnalytics(merged, [
+      { id: "architect", profile: "architect", aliasProfile: "default", isDefault: true },
+      { id: "coder", profile: "coder" },
+    ]);
+    expect(sessions.map((s: { agentId: string | null }) => s.agentId)).toEqual([
+      "architect",
+      "coder",
+    ]);
+  });
+
+  it("approval resolve is pinned to the requesting session", async () => {
+    const respondCalls: Frame[] = [];
+    // The fake harness emits every event with session_id "s1", so the created
+    // session must use that id for the bridge to route approval.request.
+    const agent = await startFakeHermesAgent({
+      "session.create": () => ({ session_id: "s1" }),
+      "prompt.submit": (_params, emit) => {
+        emit("approval.request", {
+          request_id: "req-1",
+          command: "rm -rf /tmp/x",
+          cwd: "/tmp",
+        });
+        return {};
+      },
+      "approval.respond": (params) => {
+        respondCalls.push(params);
+        return { resolved: 1 };
+      },
+    });
+    const bridge = await openBridge(agent.url, "", roster);
+
+    bridge.send({ type: "req", id: "c1", method: "connect", params: {} });
+    await bridge.waitFor((f) => f.type === "res" && f.id === "c1", "hello-ok");
+
+    bridge.send({
+      type: "req",
+      id: "s1",
+      method: "chat.send",
+      params: { sessionKey: "agent:coder:main", message: "run rm -rf /tmp/x" },
+    });
+    await bridge.waitFor((f) => f.type === "res" && f.id === "s1", "chat.send");
+    const requested = await bridge.waitFor(
+      (f) => f.type === "event" && f.event === "exec.approval.requested",
+      "approval.requested",
+    );
+    expect(at(requested, "payload.request.agentId")).toBe("coder");
+    expect(at(requested, "payload.request.sessionKey")).toBe("agent:coder:main");
+
+    bridge.send({
+      type: "req",
+      id: "r1",
+      method: "exec.approval.resolve",
+      params: { id: "req-1", decision: "allow-always" },
+    });
+    const resolved = await bridge.waitFor(
+      (f) => f.type === "res" && f.id === "r1",
+      "exec.approval.resolve",
+    );
+    expect(resolved.ok).toBe(true);
+    expect(respondCalls).toEqual([
+      expect.objectContaining({ session_id: "s1", request_id: "req-1", choice: "always" }),
+    ]);
+    const resolvedEvent = await bridge.waitFor(
+      (f) => f.type === "event" && f.event === "exec.approval.resolved",
+      "approval.resolved",
+    );
+    expect(at(resolvedEvent, "payload.decision")).toBe("allow-always");
+  });
 });

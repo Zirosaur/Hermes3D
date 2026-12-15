@@ -67,6 +67,8 @@ export type SkillInstallResult = {
 
 export type SkillUpdateRequest = {
   skillKey: string;
+  /** Hermes3D agent whose profile the toggle applies to (bridge resolves it). */
+  agentId?: string;
   enabled?: boolean;
   apiKey?: string;
 };
@@ -208,6 +210,7 @@ export const updateSkill = async (
 ): Promise<SkillUpdateResult> => {
   return client.call<SkillUpdateResult>("skills.update", {
     skillKey: resolveRequiredValue(params.skillKey, "Skill key is required to update skill setup."),
+    ...(params.agentId?.trim() ? { agentId: params.agentId.trim() } : {}),
     ...(typeof params.enabled === "boolean" ? { enabled: params.enabled } : {}),
     ...(typeof params.apiKey === "string" ? { apiKey: params.apiKey } : {}),
   });
